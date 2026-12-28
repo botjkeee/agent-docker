@@ -54,7 +54,7 @@ function started(p: Process): string {
   return String(seconds);
 }
 function bootSession(): string {
-  const id = output("sysctl", ["-n", "kern.bootsessionuuid"]).trim().toLowerCase();
+  const id = output("sysctl", ["-n", "kern.bootsessionuuid"]).toLowerCase();
   if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) throw new Error("Unexpected kern.bootsessionuuid; consumers cannot be verified");
   return id;
 }
