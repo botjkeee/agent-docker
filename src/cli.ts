@@ -3,7 +3,8 @@ import { realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { environmentName, type Options } from "./model.ts";
 import { hash, registry, names, sessionIdentity, sessionMembers, type Registry } from "./state.ts";
-import { docker, dockerEnvironment, imageEnvironments, foreignManaged, cacheGc } from "./docker.ts";
+import { lockCommand } from "./macos.ts";
+import { docker, dockerEnvironment, endpoint, imageEnvironments, foreignManaged, cacheGc } from "./docker.ts";
 import { transaction, lease, type Transaction } from "./lifecycle.ts";
 import { preview, type Finding } from "./retention.ts";
 
@@ -30,7 +31,9 @@ function parse(args: string[]): Options {
 }
 function value(args: string[], option: string): string { const v = args.shift(); if (!v || v.startsWith("--")) throw new Error(`Missing value for ${option}`); return v; }
 async function locked(r: Registry, t: Transaction, nonblocking = false): Promise<unknown> {
-  const p = Bun.spawn(["flock", "--exclusive", ...(nonblocking ? ["--nonblock", "--conflict-exit-code", "75"] : ["--wait", "900"]), "--close", join(r.dir, t.options.name + ".lock"), process.execPath, cli, "_tx", JSON.stringify(t)], { env: { ...process.env, AGENT_DOCKER_LOCKED: "1" }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const file = join(r.dir, t.options.name + ".lock");
+  const lock = process.platform === "darwin" ? lockCommand(file, nonblocking ? 0 : 900) : ["flock", "--exclusive", ...(nonblocking ? ["--nonblock", "--conflict-exit-code", "75"] : ["--wait", "900"]), "--close", file];
+  const p = Bun.spawn([...lock, process.execPath, cli, "_tx", JSON.stringify(t)], { env: { ...process.env, AGENT_DOCKER_LOCKED: "1", AGENT_DOCKER_ENDPOINT: endpoint() }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   if (code === 75 && nonblocking) return { environment: t.options.name, busy: true };
   if (code !== 0) throw new Error(err.trim() || `Transaction failed (${code})`);
@@ -71,9 +74,11 @@ async function main(): Promise<number> {
   if (action === "help" || action === "--help") {
     console.log("agent-docker run [ENV] -f compose.yaml [--disposable-volumes] -- COMMAND...\nagent-docker run ENV --reuse -- COMMAND...\nagent-docker hold ENV -f compose.yaml --reason REASON\nagent-docker release ENV --lease TOKEN\nagent-docker status [ENV] [--json]\nagent-docker port ENV SERVICE PORT\nagent-docker gc [ENV] [--apply] [--json]\nagent-docker cache-gc [--apply]"); return 0;
   }
-  if (process.platform !== "linux") throw new Error("agent-docker requires Linux flock, setsid and /proc");
+  if (!["linux", "darwin"].includes(process.platform)) throw new Error("agent-docker requires Linux or macOS");
   if (action === "run") {
-    const p = Bun.spawn(["setsid", "--wait", process.execPath, cli, "_run", ...args], { stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+    // macOS has no setsid command; detached makes the child call setsid(2), and _run verifies it.
+    const detached = process.platform === "darwin";
+    const p = Bun.spawn([...(detached ? [] : ["setsid", "--wait"]), process.execPath, cli, "_run", ...args], { stdin: "inherit", stdout: "inherit", stderr: "inherit", detached });
     function forward(signal: NodeJS.Signals): void { try { process.kill(p.pid, signal); } catch { /* child exited */ } }
     process.on("SIGINT", forward); process.on("SIGTERM", forward);
     return await p.exited;

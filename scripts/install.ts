@@ -7,6 +7,8 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { withMaintenance } from "../integration/maintenance.ts";
 
+if (process.platform !== "linux") throw new Error("scripts/install.ts поддерживает только Linux; на macOS обновляйтесь через git pull");
+
 const repo = resolve(import.meta.dir, "..");
 const home = process.env.HOME!;
 const base = join(home, ".local/share/agent-docker"), current = join(base, "current");

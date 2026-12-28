@@ -3,9 +3,20 @@ import { randomUUID } from "node:crypto";
 import { readdirSync, statSync, unlinkSync } from "node:fs";
 import { label, type Manifest, type Options, type Runtime } from "./model.ts";
 import { hash, atomic, type Registry } from "./state.ts";
+import { dockerEndpoint } from "./macos.ts";
+
+let selected: string | undefined;
+// Only a local socket: on Linux always the system one, on macOS that of the current Docker context. A transaction
+// keeps the endpoint of the command that started it, even if the user switches the context meanwhile.
+export function endpoint(): string {
+  if (process.platform !== "darwin") return "unix:///var/run/docker.sock";
+  selected ??= (process.env.AGENT_DOCKER_LOCKED === "1" && process.env.AGENT_DOCKER_ENDPOINT) || dockerEndpoint();
+  if (!/^unix:\/\/\/./.test(selected)) throw new Error(`Docker endpoint ${selected} is not a local unix socket; select a local context with docker context use`);
+  return selected;
+}
 
 export function dockerEnvironment(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, DOCKER_HOST: "unix:///var/run/docker.sock" };
+  const env: NodeJS.ProcessEnv = { ...process.env, DOCKER_HOST: endpoint() };
   for (const key of ["DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "BUILDX_BUILDER"]) delete env[key];
   env.BUILDX_BUILDER = "default";
   return env;
@@ -16,7 +27,7 @@ export async function docker(args: string[], input?: string): Promise<string> {
   return out.trim();
 }
 async function dockerResult(args: string[], input?: string) {
-  const p = Bun.spawn(["docker", "--host", "unix:///var/run/docker.sock", ...args], { env: dockerEnvironment(), stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe" });
+  const p = Bun.spawn(["docker", "--host", endpoint(), ...args], { env: dockerEnvironment(), stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { out, err, code };
 }
@@ -204,7 +215,7 @@ async function preserveLogs(r: Registry, name: string, containers: any[]): Promi
   let remaining = 64 * 1024;
   for (const c of containers) {
     if (!remaining) break;
-    const p = Bun.spawn(["docker", "--host", "unix:///var/run/docker.sock", "logs", "--tail", "80", c.Id], { env: dockerEnvironment(), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const p = Bun.spawn(["docker", "--host", endpoint(), "logs", "--tail", "80", c.Id], { env: dockerEnvironment(), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     const timeout = setTimeout(() => p.kill("SIGKILL"), 10_000);
     try {
       const [out, err, code] = await Promise.all([streamTail(p.stdout, 16 * 1024), streamTail(p.stderr, 16 * 1024), p.exited]);
@@ -271,7 +282,7 @@ export async function cleanupImages(r: Registry, name: string, protectedImages: 
 export async function cacheGc(apply: boolean): Promise<string> {
   const builder = await docker(["buildx", "inspect", "default"]);
   const context = JSON.parse(await docker(["context", "inspect", "default"]))[0];
-  if (!/^Driver:\s+docker\s*$/m.test(builder) || !/^Endpoint:\s+default\s*$/m.test(builder) || context.Endpoints?.docker?.Host !== "unix:///var/run/docker.sock") throw new Error("Default builder is not the verified local Docker driver; cache GC refused");
+  if (!/^Driver:\s+docker\s*$/m.test(builder) || !/^Endpoint:\s+default\s*$/m.test(builder) || context.Endpoints?.docker?.Host !== endpoint()) throw new Error("Default builder is not the verified local Docker driver; cache GC refused");
   if (!apply) return await docker(["buildx", "du", "--builder", "default"]) + "\nDry run: cache-gc --apply enforces a soft 20 GB budget";
   return docker(["buildx", "prune", "--builder", "default", "--force", "--max-used-space", "20GB"]);
 }
