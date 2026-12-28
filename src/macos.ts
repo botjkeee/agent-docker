@@ -18,22 +18,31 @@ export function sessionIdentity(): Session {
 }
 export function sessionAlive(session: Session): boolean {
   if (bootSession() !== session.boot) return false;
-  // One scan can miss a child forked while it was running by a process that has exited since.
-  return scan(session) || scan(session);
+  // Two clean scans in a row: one can miss a child forked while it was running by a process that has exited since.
+  // getsid(2) already fails for an exiting process that kill(pid, 0) still finds. A later scan shows it as a zombie
+  // or not at all; a process that stays unreadable without exiting counts as live.
+  let clean = 0;
+  for (let i = 0; i < 50; i++) {
+    const found = scan(session);
+    if (found === "live") return true;
+    clean = found === "none" ? clean + 1 : 0;
+    if (clean === 2) return false;
+    if (found === "unreadable") Bun.sleepSync(20);
+  }
+  return true;
 }
 export function sessionMembers(): number[] {
   return processes().map(p => p.pid).filter(pid => pid !== process.pid && sessionOf(pid) === process.pid);
 }
-function scan(session: Session): boolean {
+function scan(session: Session): "live" | "none" | "unreadable" {
   const running = processes().filter(p => !p.state.startsWith("Z"));
   // XNU never gives out a PID while a session with that ID exists. A leader with another start time therefore proves
   // that the recorded session is gone. Start times of other members prove nothing: they follow wall clock changes.
   const leader = running.find(p => p.pid === session.id);
-  if (leader && started(leader) !== session.start) return false;
-  return running.some(p => {
-    const id = sessionOf(p.pid);
-    return id === session.id || (id === undefined && exists(p.pid));
-  });
+  if (leader && started(leader) !== session.start) return "none";
+  const sessions = running.map(p => ({ pid: p.pid, id: sessionOf(p.pid) }));
+  if (sessions.some(p => p.id === session.id)) return "live";
+  return sessions.some(p => p.id === undefined && exists(p.pid)) ? "unreadable" : "none";
 }
 
 type Process = { pid: number; state: string; start: string };
