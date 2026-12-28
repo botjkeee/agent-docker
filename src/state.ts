@@ -56,6 +56,10 @@ export function names(r: Registry): string[] {
     try { return [environmentName(f.slice(0, -5))]; } catch { console.error(`Ignoring unexpected state file ${f}`); return []; }
   });
 }
+// Unreadable state is skipped here; the locked transaction of that environment reports it.
+export function manifests(r: Registry): Manifest[] {
+  return readdirSync(r.dir).filter(f => f.endsWith(".json")).flatMap(f => { try { return load(r, f.slice(0, -5)) ?? []; } catch { return []; } });
+}
 function processStat(pid: string) {
   const text = readFileSync(`/proc/${pid}/stat`, "utf8");
   const fields = text.slice(text.lastIndexOf(")") + 2).split(" ");

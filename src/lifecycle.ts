@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { load, save, forget, alive, initialPidNamespace, type Registry } from "./state.ts";
+import { load, save, forget, manifests, alive, initialPidNamespace, type Registry } from "./state.ts";
 import { configuration, checkProject, checkResourceNames, cleanup, cleanupImages, projectContainers, start, stop, resume, inventory, port } from "./docker.ts";
-import { expiresAt } from "./retention.ts";
+import { expiresAt, overLimit } from "./retention.ts";
 import { type Options, type Lease, type Manifest } from "./model.ts";
 
-export type Transaction = { action: "acquire" | "release" | "status" | "gc" | "port"; options: Options; lease?: Lease; service?: string; number?: string; evict?: string };
+export type Transaction = { action: "acquire" | "release" | "status" | "gc" | "port"; options: Options; lease?: Lease; service?: string; number?: string; limit?: boolean };
 export async function transaction(r: Registry, t: Transaction): Promise<unknown> {
   const o = t.options;
   let m = load(r, o.name);
@@ -74,8 +74,8 @@ export async function transaction(r: Registry, t: Transaction): Promise<unknown>
   if (t.action === "port") return port(r, m, t.service!, t.number!);
   if (t.action === "gc" && m.phase === "idle") {
     const expired = Date.now() >= Date.parse(expiresAt(m));
-    // Selected before the lock was taken: an environment used since then has another idle time and stays.
-    const evicted = t.evict === m.idleSince;
+    // Counted here, right before removal: other environments may have been resumed or removed since the sweep began.
+    const evicted = !!t.limit && overLimit(manifests(r), Date.now()).includes(m.name);
     if (!o.apply) return { environment: m.name, action: expired ? "expire" : evicted ? "evict" : "retain", expiresAt: expiresAt(m), volumesKept: !m.disposable };
     if (expired || evicted) return remove(r, m);
     await stop(r, m);
@@ -106,9 +106,8 @@ async function becomeIdle(r: Registry, m: Manifest): Promise<void> {
   m.phase = "idle"; m.idleSince = new Date().toISOString(); save(r, m);
 }
 async function remove(r: Registry, m: Manifest): Promise<unknown> {
-  m.phase = "cleanup";
-  save(r, m);
-  await cleanup(r, m);
+  // A blocked removal must leave a saved environment reusable.
+  await cleanup(r, m, () => { m.phase = "cleanup"; save(r, m); });
   forget(r, m.name);
   return { environment: m.name, removed: true };
 }

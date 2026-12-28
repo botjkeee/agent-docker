@@ -557,6 +557,7 @@ test("GC preserves a corrupt environment while collecting unrelated orphans", ()
   writeFileSync(cleanPath, JSON.stringify(orphan));
   writeFileSync(path, "{invalid");
   try {
+    expect(call("gc").stdout).toMatch(new RegExp(`- +${broken.name} +not checked: error`));
     const result = call("gc", "--apply");
     expect(result.status).not.toBe(0);
     expect(JSON.parse(docker("inspect", ownedContainers(broken.name)[0]))[0].State.Running).toBe(true);
@@ -608,6 +609,15 @@ function registryOf() {
   return { base: state, dir, installation: readFileSync(join(state, "installation"), "utf8").trim(), daemon: docker("info", "--format", "{{.ID}}") };
 }
 
+// Brings the registry to one environment over the limit, counting what other tests of this run left saved.
+// The added ones have no Docker resources.
+function fillOverLimit(prefix: string): string[] {
+  const dir = join(state, registryOf().dir);
+  const saved = readdirSync(dir).filter(f => f.endsWith(".json")).map(f => JSON.parse(readFileSync(join(dir, f), "utf8"))).filter(m => m.phase === "idle" && m.disposable);
+  const added = Array.from({ length: 31 - saved.length }, (_, i) => `${prefix}-${i}-${id}`);
+  added.forEach((name, i) => savedManifest(name, (i + 1) * 60_000));
+  return added;
+}
 function withoutNetwork(f: ReturnType<typeof fixture>) {
   const config = JSON.parse(readFileSync(f.file, "utf8"));
   config.services.web.network_mode = "none"; delete config.services.web.ports;
@@ -634,9 +644,8 @@ test("GC removes the longest idle environment over the limit and keeps held and 
     m.idleSince = new Date(Date.now() - hours * 3600_000).toISOString();
     writeFileSync(path, JSON.stringify(m));
   }
-  // These fill the limit without Docker resources. Locked, they still count, and GC passes them as busy at once.
-  const fillers = Array.from({ length: 30 }, (_, i) => `limit-filler-${i}-${id}`);
-  fillers.forEach((name, i) => savedManifest(name, (i + 1) * 60_000));
+  // Locked, they still count, and GC passes them as busy at once.
+  const fillers = fillOverLimit("limit-filler");
   const locks = await lockEnvironments(fillers);
   try {
     const dry = call("gc");
@@ -644,6 +653,9 @@ test("GC removes the longest idle environment over the limit and keeps held and 
     expect(dry.stdout).toMatch(new RegExp(`next gc +${oldest.name} +remove: over the limit of 30`));
     expect(dry.stdout.match(/over the limit/g)).toHaveLength(1);
     expect(ownedContainers(oldest.name)).toHaveLength(1);
+    const json = call("gc", "--json");
+    expect(json.status, json.stderr).toBe(0);
+    expect(JSON.parse(`[${json.stdout.replaceAll("}\n{", "},{")}]`).filter((f: any) => f.action === "evict").map((f: any) => f.environment)).toEqual([oldest.name]);
     const applied = call("gc", "--apply");
     expect(applied.status, applied.stderr).toBe(0);
     expect(ownedContainers(oldest.name)).toHaveLength(0);
@@ -657,18 +669,43 @@ test("GC removes the longest idle environment over the limit and keeps held and 
   expire(persistent.name);
 }, 180_000);
 
-test("an environment used after GC selected it is not removed over the limit", () => {
-  const f = fixture("limit-raced");
+test("the limit is rechecked right before removal and never applied to a single named environment", () => {
+  const f = withoutNetwork(fixture("limit-raced"));
   expect(call("release", f.name, "--lease", hold(f, ["--disposable-volumes"])).status).toBe(0);
-  const evict = (selected: string) => {
+  const path = stateFile(f.name), m = JSON.parse(readFileSync(path, "utf8"));
+  m.idleSince = new Date(Date.now() - 50 * 3600_000).toISOString();
+  writeFileSync(path, JSON.stringify(m));
+  // One step of a full sweep, as the sweep reaches this environment.
+  const sweep = () => {
     const options = { name: f.name, files: [], consumer: "e2e", reuse: false, disposable: false, command: [], apply: true, json: false };
-    const p = spawnSync(process.execPath, [cli, "_tx", JSON.stringify({ action: "gc", options, evict: selected })], { env: { ...env, AGENT_DOCKER_LOCKED: "1" }, encoding: "utf8", timeout: 120_000 });
+    const p = spawnSync(process.execPath, [cli, "_tx", JSON.stringify({ action: "gc", options, limit: true })], { env: { ...env, AGENT_DOCKER_LOCKED: "1" }, encoding: "utf8", timeout: 120_000 });
     expect(p.status, p.stderr).toBe(0);
     return JSON.parse(p.stdout);
   };
-  expect(evict(new Date(Date.now() - 3600_000).toISOString()).retained).toBe(true);
+  const fillers = fillOverLimit("limit-newer");
+  try {
+    expect(JSON.parse(call("gc", f.name, "--apply").stdout).retained).toBe(true);
+    // Another agent resumed one environment after the sweep began: 30 saved ones are left.
+    rmSync(join(state, registryOf().dir, `${fillers[0]}.json`));
+    expect(sweep().retained).toBe(true);
+    stopped(f.name);
+    savedManifest(fillers[0], 60_000);
+    expect(sweep().removed).toBe(true);
+    expect(ownedContainers(f.name)).toHaveLength(0);
+  } finally { for (const name of fillers) rmSync(join(state, registryOf().dir, `${name}.json`), { force: true }); }
+}, 120_000);
+
+test("a blocked removal leaves the saved environment reusable", () => {
+  const f = fixture("blocked-removal");
+  expect(call("release", f.name, "--lease", hold(f, ["--disposable-volumes"])).status).toBe(0);
+  const foreign = docker("create", "--network", `ad-${f.name}_default`, "python:3.14-alpine", "true");
+  foreignContainers.push(foreign);
+  const path = stateFile(f.name), m = JSON.parse(readFileSync(path, "utf8"));
+  writeFileSync(path, JSON.stringify({ ...m, idleSince: new Date(Date.now() - 73 * 3600_000).toISOString() }));
+  expect(call("gc", f.name, "--apply").status).not.toBe(0);
   stopped(f.name);
-  expect(evict(status(f.name).idleSince).removed).toBe(true);
+  docker("rm", foreign);
+  expire(f.name);
   expect(ownedContainers(f.name)).toHaveLength(0);
 }, 120_000);
 

@@ -134,8 +134,9 @@ export async function stop(r: Registry, m: Manifest): Promise<void> {
   catch (error) { console.error(`Diagnostic snapshot unavailable for ${m.name}: ${error}`); }
   for (const c of containers) if (c.State.Running) await docker(["stop", "--time", "15", c.Id]);
 }
-export async function cleanup(r: Registry, m: Manifest): Promise<void> {
+export async function cleanup(r: Registry, m: Manifest, verified: () => void = () => {}): Promise<void> {
   const { containers, networks, volumes, disposable } = await safeResources(r, m);
+  verified();
   try { await preserveLogs(r, m.name, containers); }
   catch (error) { console.error(`Diagnostic snapshot unavailable for ${m.name}: ${error}`); }
   for (const c of containers) {
