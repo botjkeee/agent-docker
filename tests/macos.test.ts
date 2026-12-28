@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fakeMacos, useContext, command } from "./fake-macos.ts";
-import { sessionAlive, sessionIdentity, sessionMembers, lockCommand } from "../src/macos.ts";
+import { sessionAlive, sessionIdentity, sessionMembers, lockCommand, dockerEndpoint } from "../src/macos.ts";
 
 // Calls the macOS code directly: on Linux with imitated commands, on a Mac with the real ones.
 const linux = process.platform === "linux";
@@ -34,6 +34,7 @@ async function session() {
   await until(() => existsSync(file));
   return { leader, ...JSON.parse(readFileSync(file, "utf8")) as { session: ReturnType<typeof sessionIdentity>; child: number; members: number[] } };
 }
+function sessionBoot() { return spawnSync("sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8", env: { ...env, PATH: path } }).stdout.trim().toLowerCase(); }
 function fakeCommand(name: string, script: string) {
   const bin = join(root, randomUUID());
   mkdirSync(bin); command(bin, name, script);
@@ -78,7 +79,7 @@ test("start times do not depend on the user's locale and time zone", async () =>
 });
 
 test("unverifiable consumers are an error, never dead", () => {
-  const gone = { id: 999_999_999, start: "1", boot: spawnSync("sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8", env: { ...env, PATH: path } }).stdout.trim().toLowerCase() };
+  const gone = { id: 999_999_999, start: "1", boot: sessionBoot() };
   expect(sessionAlive(gone)).toBe(false);
   const line = (pid: number) => `echo '${pid} S Tue Dec  1 10:00:00 2026'`;
   for (const [name, script, message] of [
@@ -87,8 +88,13 @@ test("unverifiable consumers are an error, never dead", () => {
     ["ps", `${line(1)}; ${line(process.pid)}; echo garbage`, "Unexpected ps output"],
     ["ps", line(1), "not visible"],
     ["ps", line(process.pid), "not visible"],
+    ["ps", `${line(process.pid)}; ${line(gone.id)}`, "not visible"],
     ["ps", `${line(1)}; ${line(process.pid)}; echo '${gone.id} S yesterday'`, "Unexpected ps start time"],
+    ["ps", `${line(1)}; ${line(process.pid)}; echo '${gone.id} S Thu Jan  1 00:00:00 1970'`, "Unexpected ps start time"],
     ["sysctl", "exit 1", "sysctl failed"],
+    ["sysctl", `echo ${gone.boot}-${gone.boot}`, "Unexpected kern.bootsessionuuid"],
+    ["sysctl", `echo x${gone.boot}`, "Unexpected kern.bootsessionuuid"],
+    ["sysctl", `echo ${gone.boot}x`, "Unexpected kern.bootsessionuuid"],
     ["sysctl", "exit 0", "Unexpected kern.bootsessionuuid"],
   ]) {
     fakeCommand(name, script);
@@ -102,8 +108,45 @@ test("a child forked during the first scan keeps its session alive, zombies do n
   s.leader.kill("SIGKILL"); await s.leader.exited;
   fakeCommand("ps", `${others}; [ -e ${marker} ] && echo '${s.child} S Tue Dec  1 10:00:00 2026'; touch ${marker}`);
   expect(sessionAlive(s.session)).toBe(true);
-  fakeCommand("ps", `${others}; echo '${s.child} Z Tue Dec  1 10:00:00 2026'`);
+  fakeCommand("ps", `${others}; echo '${s.child} Z+ Tue Dec  1 10:00:00 2026'`);
   expect(sessionAlive(s.session)).toBe(false);
+});
+
+test("an existing process whose session cannot be read counts as a live consumer", () => {
+  const boot = sessionBoot(), line = (pid: number) => `echo '${pid} S Tue Dec  1 10:00:00 2026'`;
+  // getsid(2) rejects this PID, and the existence check answers with an error other than "no such process".
+  const unreadable = 3_000_000_000;
+  let code: string | undefined;
+  try { process.kill(unreadable, 0); } catch (error: any) { code = error.code; }
+  expect(code).not.toBe("ESRCH");
+  fakeCommand("ps", [1, process.pid, unreadable].map(line).join("; "));
+  expect(sessionAlive({ id: 999_999_999, start: "1", boot })).toBe(true);
+  // An exited process is not evidence of anything.
+  fakeCommand("ps", [1, process.pid, 999_999_998].map(line).join("; "));
+  expect(sessionAlive({ id: 999_999_999, start: "1", boot })).toBe(false);
+});
+
+test("ps always runs with a fixed locale and time zone", () => {
+  fakeCommand("ps", `[ "$LC_ALL" = C ] && [ "$TZ" = UTC0 ] || exit 1; ${[1, process.pid].map(pid => `echo '${pid} S Tue Dec  1 10:00:00 2026'`).join("; ")}`);
+  expect(sessionMembers()).toEqual([]);
+});
+
+test("the socket comes from the selected Docker context, not from the environment", () => {
+  const saved = { ...process.env };
+  try {
+    if (linux) process.env.DOCKER_CONFIG = env.DOCKER_CONFIG;
+    const selected = dockerEndpoint();
+    expect(selected).toMatch(/^unix:\/\/\/\S+$/);
+    if (linux) expect(selected).toBe(`unix://${join(root, "macos/docker.sock")}`);
+    process.env.DOCKER_HOST = "tcp://192.0.2.1:2376";
+    expect(dockerEndpoint()).toBe(selected);
+    delete process.env.DOCKER_HOST; process.env.DOCKER_CONTEXT = "missing";
+    expect(dockerEndpoint()).toBe(selected);
+    fakeCommand("docker", "echo broken config >&2; exit 1");
+    expect(() => dockerEndpoint()).toThrow("Cannot read the current Docker context: broken config");
+  } finally {
+    for (const key of ["DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT"]) if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
+  }
 });
 
 test("the kernel process is never a member to signal", () => {
