@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { environmentName, type Manifest, type Lease, type Runtime } from "./model.ts";
+import * as macos from "./macos.ts";
 
 export function hash(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 export function privateDir(path: string): void { mkdirSync(path, { recursive: true, mode: 0o700 }); chmodSync(path, 0o700); }
@@ -67,8 +68,10 @@ function processStat(pid: string) {
 }
 // PROC_PID_INIT_INO: the kernel's fixed inode of the initial PID namespace. Session IDs recorded
 // inside another namespace are invisible to the host GC, which would stop a live consumer.
-export function initialPidNamespace(): boolean { return readlinkSync("/proc/self/ns/pid") === "pid:[4026531836]"; }
+// macOS has no PID namespaces.
+export function initialPidNamespace(): boolean { return process.platform === "darwin" || readlinkSync("/proc/self/ns/pid") === "pid:[4026531836]"; }
 export function sessionIdentity(): NonNullable<Lease["session"]> {
+  if (process.platform === "darwin") return macos.sessionIdentity();
   if (!initialPidNamespace()) throw new Error("run must execute in the host PID namespace; a sandboxed consumer cannot be protected by GC");
   const self = processStat(String(process.pid));
   if (self.session !== process.pid) throw new Error("run must execute in its own Linux process session");
@@ -87,7 +90,11 @@ function sessionProcesses(id: number) {
 export function alive(lease: Lease): boolean {
   if (lease.reason) return true;
   const session = lease.session!;
+  if (process.platform === "darwin") return macos.sessionAlive(session);
   if (readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() !== session.boot) return false;
   return sessionProcesses(session.id).some(p => p.state !== "Z" && p.state !== "X" && BigInt(p.start) >= BigInt(session.start));
 }
-export function sessionMembers(): number[] { return sessionProcesses(process.pid).map(p => p.pid).filter(pid => pid !== process.pid); }
+export function sessionMembers(): number[] {
+  if (process.platform === "darwin") return macos.sessionMembers();
+  return sessionProcesses(process.pid).map(p => p.pid).filter(pid => pid !== process.pid);
+}

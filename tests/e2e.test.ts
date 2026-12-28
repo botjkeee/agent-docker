@@ -4,19 +4,23 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { fakeMacos } from "./fake-macos.ts";
 
 const root = mkdtempSync(join(tmpdir(), "agent-docker-e2e-"));
 const state = join(root, "state");
 const cli = resolve(import.meta.dir, "../src/cli.ts");
 const id = randomUUID().slice(0, 8);
-const env = { ...process.env, AGENT_DOCKER_STATE_DIR: state };
+const mac = process.platform === "darwin";
+const real = { ...process.env, AGENT_DOCKER_STATE_DIR: state };
+const env = process.env.FAKE_MACOS ? fakeMacos(join(root, "macos"), real) : real;
+const host = mac ? spawnSync("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], { encoding: "utf8" }).stdout.trim() : "unix:///var/run/docker.sock";
 const children: ReturnType<typeof Bun.spawn>[] = [];
 const foreignContainers: string[] = [];
 const retainedVolumes: string[] = [];
 const testImageTags: string[] = [];
 
 function docker(...args: string[]) {
-  const p = spawnSync("docker", ["--host", "unix:///var/run/docker.sock", ...args], { encoding: "utf8", timeout: 30_000 });
+  const p = spawnSync("docker", ["--host", host, ...args], { encoding: "utf8", timeout: 30_000 });
   if (p.status !== 0) throw new Error(p.stderr || p.stdout);
   return p.stdout.trim();
 }
@@ -36,7 +40,8 @@ async function waitFor(check: () => boolean, description: string, timeout = 45_0
 
 // Own /28 subnets: the suite must not use up the address pools shared with other work on this host.
 let subnets = Math.floor(Math.random() * 4096);
-function subnet() { const block = subnets++ % 4096; return `198.19.${block >> 4}.${(block & 15) * 16}/28`; }
+// OrbStack itself uses a part of 198.19.0.0/16.
+function subnet() { const block = subnets++ % 4096; return `198.${mac ? 18 : 19}.${block >> 4}.${(block & 15) * 16}/28`; }
 
 function fixture(name: string) {
   const dir = join(root, name);
@@ -215,6 +220,19 @@ test("SIGTERM ends the finite command and releases its environment", async () =>
   stopped(f.name);
   expire(f.name);
   expect(ownedContainers(f.name)).toHaveLength(0);
+}, 120_000);
+
+test("Ctrl+C in a terminal ends the command and releases its environment", async () => {
+  const f = fixture("terminal"), marker = join(f.dir, "ready");
+  const script = "require('node:fs').writeFileSync(process.argv[1],'');setInterval(()=>{},1000)";
+  const p = Bun.spawn([process.execPath, cli, "run", f.name, "-f", f.file, "--disposable-volumes", "--", process.execPath, "-e", script, marker], { env, terminal: { data() {} } });
+  children.push(p);
+  await waitFor(() => existsSync(marker) || p.exitCode !== null, "consumer startup");
+  p.terminal!.write("\x03");
+  await waitFor(() => p.exitCode !== null, "interrupt cleanup", 15_000);
+  expect(p.exitCode).toBe(130);
+  stopped(f.name);
+  expire(f.name);
 }, 120_000);
 
 test("a repeated signal force-kills a command that ignored the first one", async () => {
@@ -458,7 +476,7 @@ test("invalid session identity in state fails closed rather than expiring a cons
   const path = stateFile(f.name), original = readFileSync(path, "utf8");
   const corrupted = JSON.parse(original);
   delete corrupted.leases[0].reason;
-  corrupted.leases[0].session = { id: -1, start: "0", boot: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() };
+  corrupted.leases[0].session = { id: -1, start: "0", boot: randomUUID() };
   writeFileSync(path, JSON.stringify(corrupted));
   const result = call("gc", f.name, "--apply");
   expect(result.status).not.toBe(0);
@@ -625,8 +643,8 @@ function withoutNetwork(f: ReturnType<typeof fixture>) {
   return f;
 }
 async function lockEnvironments(names: string[]) {
-  const script = 'for f in "$@"; do exec {fd}>>"$f"; flock -x "$fd"; done; echo locked; read -r _';
-  const p = Bun.spawn(["bash", "-c", script, "_", ...names.map(name => join(state, registryOf().dir, `${name}.lock`))], { stdin: "pipe", stdout: "pipe" });
+  const script = 'use Fcntl ":flock"; $| = 1; for (@ARGV) { open(my $f, ">>", $_) or die; flock($f, LOCK_EX) or die; push @held, $f } print "locked\n"; <STDIN>';
+  const p = Bun.spawn(["perl", "-e", script, ...names.map(name => join(state, registryOf().dir, `${name}.lock`))], { stdin: "pipe", stdout: "pipe" });
   children.push(p);
   const { value } = await p.stdout.getReader().read();
   expect(new TextDecoder().decode(value).trim()).toBe("locked");
@@ -714,7 +732,7 @@ test("exhausted Docker address pools are explained with a safe next step", () =>
   mkdirSync(bin);
   // Really exhausting the pools would break every other user of this host.
   writeFileSync(join(bin, "docker"), `#!/bin/sh\nfor a in "$@"; do [ "$a" = up ] && { echo "failed to create network ad-${f.name}_default: Error response from daemon: all predefined address pools have been fully subnetted" >&2; exit 1; }; done\nexec ${Bun.which("docker")} "$@"\n`, { mode: 0o755 });
-  const p = spawnSync(process.execPath, [cli, "hold", f.name, "-f", f.file, "--reason", "exhausted pools"], { env: { ...env, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8", timeout: 120_000 });
+  const p = spawnSync(process.execPath, [cli, "hold", f.name, "-f", f.file, "--reason", "exhausted pools"], { env: { ...env, PATH: `${bin}:${env.PATH}` }, encoding: "utf8", timeout: 120_000 });
   expect(p.status).not.toBe(0);
   expect(p.stderr).toContain("Docker has no free addresses for a new network");
   expect(p.stderr).toContain("agent-docker gc");
@@ -854,9 +872,9 @@ test("an unrelated container disappearing during inspection does not block safe 
   const bin = join(f.dir, "bin"); mkdirSync(bin);
   const marker = join(f.dir, "removed");
   // Model an independent task removing its own container just after the list snapshot.
-  const wrapper = `#!${process.execPath}\nimport{spawnSync}from'node:child_process';import{existsSync,writeFileSync}from'node:fs';const args=process.argv.slice(2);const p=spawnSync('/usr/bin/docker',args,{encoding:'utf8',maxBuffer:Infinity});if(args.includes('ps')&&args.includes('-aq')&&!args.includes('--filter')&&!existsSync(${JSON.stringify(marker)})){spawnSync('/usr/bin/docker',['--host','unix:///var/run/docker.sock','rm',${JSON.stringify(ghost)}]);writeFileSync(${JSON.stringify(marker)},'removed')}process.stdout.write(p.stdout||'');process.stderr.write(p.stderr||'');process.exitCode=p.status??1;`;
+  const wrapper = `#!${process.execPath}\nimport{spawnSync}from'node:child_process';import{existsSync,writeFileSync}from'node:fs';const args=process.argv.slice(2);const p=spawnSync(${JSON.stringify(Bun.which("docker"))},args,{encoding:'utf8',maxBuffer:Infinity});if(args.includes('ps')&&args.includes('-aq')&&!args.includes('--filter')&&!existsSync(${JSON.stringify(marker)})){spawnSync(${JSON.stringify(Bun.which("docker"))},['--host',${JSON.stringify(host)},'rm',${JSON.stringify(ghost)}]);writeFileSync(${JSON.stringify(marker)},'removed')}process.stdout.write(p.stdout||'');process.stderr.write(p.stderr||'');process.exitCode=p.status??1;`;
   writeFileSync(join(bin, "docker"), wrapper, { mode: 0o755 });
-  const result = spawnSync(process.execPath, [cli, "release", f.name, "--lease", token], { env: { ...env, PATH: bin + ":" + process.env.PATH }, encoding: "utf8", timeout: 120_000 });
+  const result = spawnSync(process.execPath, [cli, "release", f.name, "--lease", token], { env: { ...env, PATH: bin + ":" + env.PATH }, encoding: "utf8", timeout: 120_000 });
   expect(existsSync(marker)).toBe(true);
   expect(result.status, result.stderr).toBe(0);
   stopped(f.name); expire(f.name);

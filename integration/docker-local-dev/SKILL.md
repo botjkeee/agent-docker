@@ -5,13 +5,13 @@ description: Use when creating, changing, starting, testing, or debugging Docker
 
 # Docker Local Development
 
-Reproduce the project's real environment and isolate each worktree. On hosts with `agent-docker` installed, temporary test environments are managed by `agent-docker`. Every consumer registers before use. The last release stops services; the saved environment remains reusable for up to 72 idle hours.
+Reproduce the project's real environment and isolate each worktree. On hosts with `agent-docker` installed, temporary test environments are managed by `agent-docker`, on Linux and macOS alike. Every consumer registers before use. The last release stops services; the saved environment remains reusable for up to 72 idle hours.
 
 ## Prepare
 
 1. Inspect production manifests, CI, existing Compose/Dockerfiles, migrations, extensions and runtime constraints. Match production-compatible versions; upgrades are separate work.
 2. For a new unconstrained service, verify stable releases and supported image tags from the official source. Exclude previews and pin a meaningful tag, never `latest`.
-3. Inspect `agent-docker status`, `docker compose ls`, `docker ps` with labels/ports, and `ss -ltn` before choosing an environment or port. Unknown existing resources are protected.
+3. Inspect `agent-docker status`, `docker compose ls`, `docker ps` with labels/ports, and `ss -ltn` (macOS: `lsof -nP -iTCP -sTCP:LISTEN`) before choosing an environment or port. Unknown existing resources are protected.
 4. Keep Compose resource names scoped to its project. Remove `container_name`; do not assign global names to nonexternal networks or volumes. Keep databases and application code separate between worktrees unless sharing is intentional.
 5. Add healthchecks and make dependents wait for readiness. Validate Compose with `docker compose config --quiet`.
 
@@ -49,7 +49,7 @@ The wrapped command must wait for its children. Do not daemonize unregistered ba
 
 ## Failure and cleanup
 
-Use service logs/health, real migrations and connection tests to diagnose failures. `agent-docker status ENV --json` shows consumers; `agent-docker gc` previews abandoned runs and `agent-docker gc --apply` collects provably orphaned ones. A killed controller with a living child stays protected. Do not infer abandonment from age or a missing controller PID. Unknown/corrupt state or a foreign network user requires investigation, not forced deletion.
+Use service logs/health, real migrations and connection tests to diagnose failures. `agent-docker status ENV --json` shows consumers; `agent-docker gc` previews abandoned runs and `agent-docker gc --apply` collects provably orphaned ones. A killed controller with a living child stays protected. Do not infer abandonment from age or a missing controller PID. On macOS the utility uses the current Docker context and accepts only a local unix socket. A sandbox that blocks or hides `ps` makes `run` and `gc` refuse; run them outside it. Unknown/corrupt state or a foreign network user requires investigation, not forced deletion.
 
 At most 30 saved environments are kept: the next full sweep removes the longest idle ones over the limit, never active, held or persistent-volume environments. `agent-docker gc` lists what will be removed and when. On `Docker has no free addresses for a new network`, follow the printed advice and never prune.
 

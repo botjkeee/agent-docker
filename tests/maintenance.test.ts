@@ -20,7 +20,7 @@ async function until(check: () => boolean) {
   while (!check()) { if (Date.now() - start > 5000) throw new Error("Timed out"); await Bun.sleep(20); }
 }
 
-test("maintenance excludes new calls and drains an old acquisition before its first manifest", async () => {
+test.skipIf(process.platform !== "linux")("maintenance excludes new calls and drains an old acquisition before its first manifest", async () => {
   const f = fixture();
   const actor = Bun.spawn([f.launcher], { stdout: "pipe", stderr: "pipe" });
   let transition: Promise<void> | undefined;
@@ -48,7 +48,7 @@ test("maintenance excludes new calls and drains an old acquisition before its fi
   }
 });
 
-test("maintenance timeout preserves the old launcher and never switches a live consumer", async () => {
+test.skipIf(process.platform !== "linux")("maintenance timeout preserves the old launcher and never switches a live consumer", async () => {
   const f = fixture(), original = readFileSync(f.launcher, "utf8");
   const actor = Bun.spawn([f.launcher], { stdout: "pipe", stderr: "pipe" });
   try {
