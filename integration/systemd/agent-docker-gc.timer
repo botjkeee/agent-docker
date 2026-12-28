@@ -1,0 +1,10 @@
+[Unit]
+Description=Check orphaned and expired test environments every 15 minutes
+
+[Timer]
+OnStartupSec=3min
+OnUnitActiveSec=15min
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

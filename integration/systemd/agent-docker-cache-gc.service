@@ -1,0 +1,8 @@
+[Unit]
+Description=Maintain a soft 20 GB local Docker build cache budget
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/sg docker -c "%h/.local/bin/agent-docker cache-gc --apply"
+TimeoutStartSec=15min

@@ -1,0 +1,8 @@
+[Unit]
+Description=Stop orphaned runs and expire saved agent-docker environments
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/sg docker -c "%h/.local/bin/agent-docker gc --apply"
+TimeoutStartSec=15min

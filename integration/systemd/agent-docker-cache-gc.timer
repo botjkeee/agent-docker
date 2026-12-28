@@ -1,0 +1,10 @@
+[Unit]
+Description=Maintain local Docker build cache daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
