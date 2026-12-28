@@ -5,7 +5,7 @@ description: Use when creating, changing, starting, testing, or debugging Docker
 
 # Docker Local Development
 
-Reproduce the project's real environment and isolate each worktree. On hosts with `agent-docker` installed, temporary test environments are managed by `agent-docker`. Every consumer registers before use. The last release stops services; the saved environment remains reusable for 72 idle hours.
+Reproduce the project's real environment and isolate each worktree. On hosts with `agent-docker` installed, temporary test environments are managed by `agent-docker`. Every consumer registers before use. The last release stops services; the saved environment remains reusable for up to 72 idle hours.
 
 ## Prepare
 
@@ -50,6 +50,8 @@ The wrapped command must wait for its children. Do not daemonize unregistered ba
 ## Failure and cleanup
 
 Use service logs/health, real migrations and connection tests to diagnose failures. `agent-docker status ENV --json` shows consumers; `agent-docker gc` previews abandoned runs and `agent-docker gc --apply` collects provably orphaned ones. A killed controller with a living child stays protected. Do not infer abandonment from age or a missing controller PID. Unknown/corrupt state or a foreign network user requires investigation, not forced deletion.
+
+At most 30 saved environments are kept: the next full sweep removes the longest idle ones over the limit, never active, held or persistent-volume environments. `agent-docker gc` lists what will be removed and when. On `Docker has no free addresses for a new network`, follow the printed advice and never prune.
 
 After 72 idle hours, the utility removes exact owned containers/networks, confirmed temporary volumes and unreferenced owned build images on the next 15-minute sweep. `status` shows `idleSince`/`expiresAt`. Persistent/external volumes and bind contents remain. Daily cache GC separately has a soft 20 GB budget and never runs global container/image/volume prune. See the agent-docker README for commands, state/log locations and recovery limits.
 

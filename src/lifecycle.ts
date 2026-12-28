@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { load, save, forget, alive, initialPidNamespace, type Registry } from "./state.ts";
 import { configuration, checkProject, checkResourceNames, cleanup, cleanupImages, projectContainers, start, stop, resume, inventory, port } from "./docker.ts";
-import { retentionMs, type Options, type Lease, type Manifest } from "./model.ts";
+import { expiresAt } from "./retention.ts";
+import { type Options, type Lease, type Manifest } from "./model.ts";
 
-export type Transaction = { action: "acquire" | "release" | "status" | "gc" | "port"; options: Options; lease?: Lease; service?: string; number?: string };
+export type Transaction = { action: "acquire" | "release" | "status" | "gc" | "port"; options: Options; lease?: Lease; service?: string; number?: string; evict?: string };
 export async function transaction(r: Registry, t: Transaction): Promise<unknown> {
   const o = t.options;
   let m = load(r, o.name);
@@ -73,8 +74,10 @@ export async function transaction(r: Registry, t: Transaction): Promise<unknown>
   if (t.action === "port") return port(r, m, t.service!, t.number!);
   if (t.action === "gc" && m.phase === "idle") {
     const expired = Date.now() >= Date.parse(expiresAt(m));
-    if (!o.apply) return { environment: m.name, action: expired ? "expire" : "retain", expiresAt: expiresAt(m) };
-    if (expired) return remove(r, m);
+    // Selected before the lock was taken: an environment used since then has another idle time and stays.
+    const evicted = t.evict === m.idleSince;
+    if (!o.apply) return { environment: m.name, action: expired ? "expire" : evicted ? "evict" : "retain", expiresAt: expiresAt(m), volumesKept: !m.disposable };
+    if (expired || evicted) return remove(r, m);
     await stop(r, m);
     await cleanupImages(r, m.name, m.runtime?.acceptedImages);
     return { environment: m.name, retained: true, expiresAt: expiresAt(m) };
@@ -97,7 +100,6 @@ export async function transaction(r: Registry, t: Transaction): Promise<unknown>
   await becomeIdle(r, m);
   return { environment: m.name, stopped: true, expiresAt: expiresAt(m) };
 }
-function expiresAt(m: Manifest): string { return new Date(Date.parse(m.idleSince!) + retentionMs).toISOString(); }
 async function becomeIdle(r: Registry, m: Manifest): Promise<void> {
   m.phase = "stopping"; save(r, m);
   await stop(r, m);

@@ -34,6 +34,10 @@ async function waitFor(check: () => boolean, description: string, timeout = 45_0
   throw new Error(`Timed out: ${description}`);
 }
 
+// Own /28 subnets: the suite must not use up the address pools shared with other work on this host.
+let subnets = Math.floor(Math.random() * 4096);
+function subnet() { const block = subnets++ % 4096; return `198.19.${block >> 4}.${(block & 15) * 16}/28`; }
+
 function fixture(name: string) {
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true });
@@ -45,7 +49,7 @@ function fixture(name: string) {
       ports: ["127.0.0.1::8080"],
       volumes: ["data:/data"], working_dir: "/data",
       healthcheck: { test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080')"], interval: "1s", timeout: "2s", retries: 20 }
-    } }, volumes: { data: {} }
+    } }, volumes: { data: {} }, networks: { default: { ipam: { config: [{ subnet: subnet() }] } } }
   }));
   return { dir, file, name: `${name}-${id}` };
 }
@@ -122,27 +126,16 @@ afterAll(async () => {
     if (child.exitCode === null) child.kill();
   }
   await Bun.sleep(300);
-  // Explicit test namespace only; no global pruning or pre-existing resources.
-  const ids = docker("ps", "-aq", "--filter", "label=dev.datalouna.agent-docker.managed=true");
-  for (const container of ids.split("\n").filter(Boolean)) {
-    const project = docker("inspect", "-f", '{{index .Config.Labels "com.docker.compose.project"}}', container);
-    if (project.endsWith(`-${id}`)) docker("rm", "-f", container);
+  // Only this run's installation; other work on the host may create and remove managed resources meanwhile.
+  if (existsSync(join(state, "installation"))) {
+    const own = ["--filter", `label=dev.datalouna.agent-docker.installation=${readFileSync(join(state, "installation"), "utf8").trim()}`];
+    const list = (...args: string[]) => [...new Set(docker(...args, ...own).split("\n").filter(Boolean))];
+    for (const container of list("ps", "-aq")) docker("rm", "-f", container);
+    for (const network of list("network", "ls", "-q")) docker("network", "rm", network);
+    for (const volume of list("volume", "ls", "-q")) docker("volume", "rm", volume);
+    for (const image of list("image", "ls", "--format", "{{.Repository}}:{{.Tag}}")) { try { docker("image", "rm", image); } catch { /* used by a foreign tag test */ } }
   }
-  for (const kind of ["network", "volume"]) {
-    const resources = docker(kind, "ls", "-q", "--filter", "label=dev.datalouna.agent-docker.managed=true");
-    for (const resource of resources.split("\n").filter(Boolean)) {
-      const info = JSON.parse(docker(kind, "inspect", resource))[0];
-      if (info.Labels?.["dev.datalouna.agent-docker.environment"]?.endsWith(`-${id}`)) docker(kind, "rm", resource);
-    }
-  }
-  for (const volume of retainedVolumes) { try { docker("volume", "rm", volume); } catch {} }
-  const images = docker("image", "ls", "-q", "--filter", "label=dev.datalouna.agent-docker.managed=true");
-  for (const image of [...new Set(images.split("\n").filter(Boolean))]) {
-    const info = JSON.parse(docker("image", "inspect", image))[0];
-    if (info.Config.Labels?.["dev.datalouna.agent-docker.environment"]?.endsWith(`-${id}`)) {
-      for (const tag of info.RepoTags || [image]) { try { docker("image", "rm", tag); } catch {} }
-    }
-  }
+  for (const volume of retainedVolumes) { try { docker("volume", "rm", volume); } catch { /* already removed */ } }
   for (const tag of testImageTags) { try { docker("image", "rm", tag); } catch {} }
   rmSync(root, { recursive: true, force: true });
 });
@@ -606,6 +599,94 @@ test("idle stack stops immediately, reuses the same container and expires after 
   expect(docker("volume", "ls", "-q", "--filter", `label=com.docker.compose.project=ad-${f.name}`)).toBe("");
 }, 120_000);
 
+function savedManifest(name: string, idleMs: number, change: object = {}) {
+  const { base, daemon, dir, installation } = registryOf();
+  writeFileSync(join(base, dir, `${name}.json`), JSON.stringify({ version: 2, name, project: `ad-${name}`, installation, daemon, created: new Date().toISOString(), phase: "idle", hash: "0".repeat(64), mutable: false, disposable: true, leases: [], idleSince: new Date(Date.now() - idleMs).toISOString(), ...change }));
+}
+function registryOf() {
+  const dir = readdirSync(state, { withFileTypes: true }).find(d => d.isDirectory())!.name;
+  return { base: state, dir, installation: readFileSync(join(state, "installation"), "utf8").trim(), daemon: docker("info", "--format", "{{.ID}}") };
+}
+
+function withoutNetwork(f: ReturnType<typeof fixture>) {
+  const config = JSON.parse(readFileSync(f.file, "utf8"));
+  config.services.web.network_mode = "none"; delete config.services.web.ports;
+  writeFileSync(f.file, JSON.stringify(config));
+  return f;
+}
+async function lockEnvironments(names: string[]) {
+  const script = 'for f in "$@"; do exec {fd}>>"$f"; flock -x "$fd"; done; echo locked; read -r _';
+  const p = Bun.spawn(["bash", "-c", script, "_", ...names.map(name => join(state, registryOf().dir, `${name}.lock`))], { stdin: "pipe", stdout: "pipe" });
+  children.push(p);
+  const { value } = await p.stdout.getReader().read();
+  expect(new TextDecoder().decode(value).trim()).toBe("locked");
+  return p;
+}
+
+test("GC removes the longest idle environment over the limit and keeps held and persistent ones", async () => {
+  const oldest = fixture("limit-oldest"), persistent = withoutNetwork(fixture("limit-persistent")), held = withoutNetwork(fixture("limit-held"));
+  expect(call("release", oldest.name, "--lease", hold(oldest, ["--disposable-volumes"])).status).toBe(0);
+  expect(call("release", persistent.name, "--lease", hold(persistent)).status).toBe(0);
+  retainedVolumes.push(`ad-${persistent.name}_data`);
+  const heldLease = hold(held, ["--disposable-volumes"]);
+  for (const [name, hours] of [[oldest.name, 50], [persistent.name, 60]] as const) {
+    const path = stateFile(name), m = JSON.parse(readFileSync(path, "utf8"));
+    m.idleSince = new Date(Date.now() - hours * 3600_000).toISOString();
+    writeFileSync(path, JSON.stringify(m));
+  }
+  // These fill the limit without Docker resources. Locked, they still count, and GC passes them as busy at once.
+  const fillers = Array.from({ length: 30 }, (_, i) => `limit-filler-${i}-${id}`);
+  fillers.forEach((name, i) => savedManifest(name, (i + 1) * 60_000));
+  const locks = await lockEnvironments(fillers);
+  try {
+    const dry = call("gc");
+    expect(dry.status, dry.stderr).toBe(0);
+    expect(dry.stdout).toMatch(new RegExp(`next gc +${oldest.name} +remove: over the limit of 30`));
+    expect(dry.stdout.match(/over the limit/g)).toHaveLength(1);
+    expect(ownedContainers(oldest.name)).toHaveLength(1);
+    const applied = call("gc", "--apply");
+    expect(applied.status, applied.stderr).toBe(0);
+    expect(ownedContainers(oldest.name)).toHaveLength(0);
+    expect(docker("volume", "ls", "-q", "--filter", `label=com.docker.compose.project=ad-${oldest.name}`)).toBe("");
+    stopped(persistent.name);
+    expect(status(held.name).leases).toHaveLength(1);
+    for (const name of fillers) expect(existsSync(join(state, registryOf().dir, `${name}.json`))).toBe(true);
+  } finally { locks.kill(); await locks.exited; for (const name of fillers) rmSync(join(state, registryOf().dir, `${name}.json`), { force: true }); }
+  expect(call("release", held.name, "--lease", heldLease).status).toBe(0);
+  expire(held.name);
+  expire(persistent.name);
+}, 180_000);
+
+test("an environment used after GC selected it is not removed over the limit", () => {
+  const f = fixture("limit-raced");
+  expect(call("release", f.name, "--lease", hold(f, ["--disposable-volumes"])).status).toBe(0);
+  const evict = (selected: string) => {
+    const options = { name: f.name, files: [], consumer: "e2e", reuse: false, disposable: false, command: [], apply: true, json: false };
+    const p = spawnSync(process.execPath, [cli, "_tx", JSON.stringify({ action: "gc", options, evict: selected })], { env: { ...env, AGENT_DOCKER_LOCKED: "1" }, encoding: "utf8", timeout: 120_000 });
+    expect(p.status, p.stderr).toBe(0);
+    return JSON.parse(p.stdout);
+  };
+  expect(evict(new Date(Date.now() - 3600_000).toISOString()).retained).toBe(true);
+  stopped(f.name);
+  expect(evict(status(f.name).idleSince).removed).toBe(true);
+  expect(ownedContainers(f.name)).toHaveLength(0);
+}, 120_000);
+
+test("exhausted Docker address pools are explained with a safe next step", () => {
+  const f = fixture("exhausted"), bin = join(f.dir, "bin");
+  mkdirSync(bin);
+  // Really exhausting the pools would break every other user of this host.
+  writeFileSync(join(bin, "docker"), `#!/bin/sh\nfor a in "$@"; do [ "$a" = up ] && { echo "failed to create network ad-${f.name}_default: Error response from daemon: all predefined address pools have been fully subnetted" >&2; exit 1; }; done\nexec ${Bun.which("docker")} "$@"\n`, { mode: 0o755 });
+  const p = spawnSync(process.execPath, [cli, "hold", f.name, "-f", f.file, "--reason", "exhausted pools"], { env: { ...env, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8", timeout: 120_000 });
+  expect(p.status).not.toBe(0);
+  expect(p.stderr).toContain("Docker has no free addresses for a new network");
+  expect(p.stderr).toContain("agent-docker gc");
+  expect(p.stderr).toContain("default-address-pools");
+  expect(p.stderr).toContain("all predefined address pools have been fully subnetted");
+  expect(p.stderr).toMatch(/Do not run docker (network|system) prune/);
+  expect(status(f.name)).toBeNull();
+}, 120_000);
+
 function databaseFixture(name: string) {
   const f = builtFixture(name), config = JSON.parse(readFileSync(f.file, "utf8"));
   config.services.db = { image: "postgres:18.4-alpine3.23", environment: { POSTGRES_PASSWORD: "e2e-only", POSTGRES_DB: "e2e" }, volumes: ["pgdata:/var/lib/postgresql"], healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres", "-d", "e2e"], interval: "1s", timeout: "2s", retries: 30 } };
@@ -736,7 +817,7 @@ test("an unrelated container disappearing during inspection does not block safe 
   const bin = join(f.dir, "bin"); mkdirSync(bin);
   const marker = join(f.dir, "removed");
   // Model an independent task removing its own container just after the list snapshot.
-  const wrapper = `#!${process.execPath}\nimport{spawnSync}from'node:child_process';import{existsSync,writeFileSync}from'node:fs';const args=process.argv.slice(2);const p=spawnSync('/usr/bin/docker',args,{encoding:'utf8'});if(args.includes('ps')&&args.includes('-aq')&&!args.includes('--filter')&&!existsSync(${JSON.stringify(marker)})){spawnSync('/usr/bin/docker',['--host','unix:///var/run/docker.sock','rm',${JSON.stringify(ghost)}]);writeFileSync(${JSON.stringify(marker)},'removed')}process.stdout.write(p.stdout||'');process.stderr.write(p.stderr||'');process.exit(p.status??1);`;
+  const wrapper = `#!${process.execPath}\nimport{spawnSync}from'node:child_process';import{existsSync,writeFileSync}from'node:fs';const args=process.argv.slice(2);const p=spawnSync('/usr/bin/docker',args,{encoding:'utf8',maxBuffer:Infinity});if(args.includes('ps')&&args.includes('-aq')&&!args.includes('--filter')&&!existsSync(${JSON.stringify(marker)})){spawnSync('/usr/bin/docker',['--host','unix:///var/run/docker.sock','rm',${JSON.stringify(ghost)}]);writeFileSync(${JSON.stringify(marker)},'removed')}process.stdout.write(p.stdout||'');process.stderr.write(p.stderr||'');process.exitCode=p.status??1;`;
   writeFileSync(join(bin, "docker"), wrapper, { mode: 0o755 });
   const result = spawnSync(process.execPath, [cli, "release", f.name, "--lease", token], { env: { ...env, PATH: bin + ":" + process.env.PATH }, encoding: "utf8", timeout: 120_000 });
   expect(existsSync(marker)).toBe(true);

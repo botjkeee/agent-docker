@@ -20,7 +20,15 @@ async function dockerResult(args: string[], input?: string) {
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { out, err, code };
 }
-function failure(args: string[], code: number, err: string): Error { return new Error(`Docker ${args[0]} failed (${code}): ${err.slice(-4000)}`); }
+function failure(args: string[], code: number, err: string): Error {
+  const message = `Docker ${args[0]} failed (${code}): ${err.slice(-4000)}`;
+  // Docker 29 wording, then the wording of earlier releases.
+  if (!/all predefined address pools have been fully subnetted|could not find an available, non-overlapping IPv4 address pool/.test(err)) return new Error(message);
+  return new Error(`Docker has no free addresses for a new network: every existing network, including those of saved stopped environments, holds a range.
+"agent-docker gc" shows what will be removed and when; "agent-docker gc --apply" removes only what is already due. To keep working now, join a suitable saved environment with --reuse.
+If this repeats, ask the host administrator to add smaller ranges through default-address-pools in /etc/docker/daemon.json. Do not run docker network prune or docker system prune: they delete networks saved by other tasks.
+${message}`);
+}
 export function ownership(r: Registry, name: string): Record<string, string> {
   return { [`${label}.managed`]: "true", [`${label}.installation`]: r.installation, [`${label}.environment`]: name };
 }

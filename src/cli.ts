@@ -1,10 +1,11 @@
 #!/usr/bin/env bun
 import { realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { environmentName, type Options } from "./model.ts";
-import { hash, registry, names, sessionIdentity, sessionMembers, type Registry } from "./state.ts";
+import { environmentName, type Manifest, type Options } from "./model.ts";
+import { hash, registry, names, load, sessionIdentity, sessionMembers, type Registry } from "./state.ts";
 import { docker, dockerEnvironment, imageEnvironments, foreignManaged, cacheGc } from "./docker.ts";
 import { transaction, lease, type Transaction } from "./lifecycle.ts";
+import { overLimit, preview, type Finding } from "./retention.ts";
 
 const cli = realpathSync(import.meta.path);
 function parse(args: string[]): Options {
@@ -65,6 +66,8 @@ async function run(r: Registry, o: Options): Promise<number> {
   }
   return signal || code;
 }
+// Broken state is reported by the locked transaction of that environment.
+function readable(r: Registry, name: string): Manifest[] { try { return [load(r, name)].filter(m => m !== undefined); } catch { return []; } }
 async function main(): Promise<number> {
   const [action = "help", ...args] = process.argv.slice(2);
   if (action === "help" || action === "--help") {
@@ -99,11 +102,16 @@ async function main(): Promise<number> {
   if (action === "status" || action === "gc") {
     const everything = !args.some(a => !a.startsWith("--"));
     const selected = everything ? [...new Set([...names(r), ...(action === "gc" ? await imageEnvironments(r) : [])])] : [o.name];
+    const evictions = everything && action === "gc" ? overLimit(selected.flatMap(name => readable(r, name)), Date.now()) : new Map<string, string>();
+    const table = everything && action === "gc" && !o.apply && !o.json, findings: Finding[] = [];
     let failed = false;
     for (const name of selected) {
-      try { print(await locked(r, { action, options: { ...o, name } }, action === "gc")); }
-      catch (error: any) { failed = true; console.error(`${name}: ${error.message || error}`); }
+      try {
+        const result = await locked(r, { action, options: { ...o, name }, evict: evictions.get(name) }, action === "gc");
+        if (table) findings.push(result as Finding); else print(result);
+      } catch (error: any) { failed = true; console.error(`${name}: ${error.message || error}`); }
     }
+    if (table) print(preview(findings));
     if (everything) {
       const foreign = await foreignManaged(r);
       if (foreign.length) console.error(`Warning: ${foreign.length} managed resource(s) belong to other agent-docker installations and are never collected here:\n  ${foreign.join("\n  ")}`);
