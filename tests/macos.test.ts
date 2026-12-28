@@ -126,6 +126,39 @@ test("an existing process whose session cannot be read counts as a live consumer
   expect(sessionAlive({ id: 999_999_999, start: "1", boot })).toBe(false);
 });
 
+test("an unrelated process caught while exiting does not keep a finished session alive", () => {
+  const session = { id: 999_999_999, start: "1", boot: sessionBoot() }, unreadable = 3_000_000_000;
+  const line = (pid: number, state = "S") => `echo '${pid} ${state} Tue Dec  1 10:00:00 2026'`;
+  // The first snapshot still shows it running; the next one shows a zombie or nothing.
+  for (const later of [line(unreadable, "Z"), "true"]) {
+    const marker = join(root, randomUUID());
+    fakeCommand("ps", `${line(1)}; ${line(process.pid)}; if [ -e ${marker} ]; then ${later}; else ${line(unreadable)}; touch ${marker}; fi`);
+    expect(sessionAlive(session)).toBe(false);
+  }
+});
+
+test("a child of a process caught while exiting keeps the session alive", async () => {
+  const s = await session(), marker = join(root, randomUUID());
+  s.leader.kill("SIGKILL"); await s.leader.exited;
+  const line = (pid: number) => `echo '${pid} S Tue Dec  1 10:00:00 2026'`;
+  // Snapshots: unreadable parent, nothing yet, then its child.
+  fakeCommand("ps", `echo >> ${marker}; ${line(1)}; ${line(process.pid)}; case $(wc -l < ${marker} | tr -d ' ') in 1) ${line(3_000_000_000)};; 2) ;; *) ${line(s.child)};; esac`);
+  expect(sessionAlive(s.session)).toBe(true);
+});
+
+test("a real unreaped zombie listed as running does not keep a finished session alive", async () => {
+  const file = join(root, randomUUID()), marker = file + ".seen";
+  // The parent never calls wait. On macOS getsid(2) fails for the zombie while kill(pid, 0) succeeds.
+  const parent = Bun.spawn(["perl", "-e", 'my $p = fork; exit 0 unless $p; open(my $f, ">", $ARGV[0]); print $f $p; close $f; sleep 60', file], { detached: true });
+  pids.push(parent.pid);
+  await until(() => existsSync(file) && readFileSync(file, "utf8") !== "");
+  const zombie = Number(readFileSync(file, "utf8"));
+  await until(() => spawnSync("ps", ["-o", "stat=", "-p", String(zombie)], { encoding: "utf8" }).stdout.trim().startsWith("Z"));
+  const real = Bun.which("ps", { PATH: path });
+  fakeCommand("ps", `if [ -e ${marker} ]; then exec ${real} "$@"; fi; touch ${marker}; for p in 1 ${process.pid} ${zombie}; do echo "$p S Tue Dec  1 10:00:00 2026"; done`);
+  expect(sessionAlive({ id: 999_999_999, start: "1", boot: sessionBoot() })).toBe(false);
+});
+
 test("ps always runs with a fixed locale and time zone", () => {
   fakeCommand("ps", `[ "$LC_ALL" = C ] && [ "$TZ" = UTC0 ] || exit 1; ${[1, process.pid].map(pid => `echo '${pid} S Tue Dec  1 10:00:00 2026'`).join("; ")}`);
   expect(sessionMembers()).toEqual([]);
