@@ -19,39 +19,43 @@ export function sessionIdentity(): Session {
 export function sessionAlive(session: Session): boolean {
   if (bootSession() !== session.boot) return false;
   // Two clean scans in a row: one can miss a child forked while it was running by a process that has exited since.
-  // getsid(2) already fails for an exiting process that kill(pid, 0) still finds. A later scan shows it as a zombie
-  // or not at all; a process that stays unreadable without exiting counts as live.
   let clean = 0;
   for (let i = 0; i < 50; i++) {
     const found = scan(session);
     if (found === "live") return true;
     clean = found === "none" ? clean + 1 : 0;
     if (clean === 2) return false;
-    if (found === "unreadable") Bun.sleepSync(20);
+    if (found === "unsure") Bun.sleepSync(20);
   }
   return true;
 }
 export function sessionMembers(): number[] {
   return processes().map(p => p.pid).filter(pid => pid !== process.pid && sessionOf(pid) === process.pid);
 }
-function scan(session: Session): "live" | "none" | "unreadable" {
-  const running = processes().filter(p => !p.state.startsWith("Z"));
+function scan(session: Session): "live" | "none" | "unsure" {
+  const all = processes(), running = all.filter(p => !p.state.startsWith("Z"));
   // XNU never gives out a PID while a session with that ID exists. A leader with another start time therefore proves
   // that the recorded session is gone. Start times of other members prove nothing: they follow wall clock changes.
   const leader = running.find(p => p.pid === session.id);
   if (leader && started(leader) !== session.start) return "none";
-  const sessions = running.map(p => ({ pid: p.pid, id: sessionOf(p.pid) }));
-  if (sessions.some(p => p.id === session.id)) return "live";
-  return sessions.some(p => p.id === undefined && exists(p.pid)) ? "unreadable" : "none";
+  const read = running.map(p => ({ ...p, session: sessionOf(p.pid) }));
+  if (read.some(p => p.session === session.id)) return "live";
+  // The group of the leader exists, but ps shows none of it: something is hidden or was forked meanwhile.
+  if (!all.some(p => p.group === session.id) && groupExists(session.id)) return "unsure";
+  // getsid(2) fails for a process that exits or has exited since the snapshot. It may have left a new child in the
+  // session, unless its process group belongs to another one. A process that ps already shows exiting (E) could not
+  // fork any more, so its children are in the snapshot; it may also stay in that state for as long as the Mac is up.
+  const foreign = new Set(read.filter(p => p.session !== undefined).map(p => p.group));
+  return read.some(p => p.session === undefined && !p.state.includes("E") && !foreign.has(p.group)) ? "unsure" : "none";
 }
 
-type Process = { pid: number; state: string; start: string };
+type Process = { pid: number; group: number; state: string; start: string };
 function processes(): Process[] {
   // One keyword per -o: BSD ps takes everything after "=" as the header text. lstart follows the locale and time zone.
-  const list = output("ps", ["-ax", "-o", "pid=", "-o", "stat=", "-o", "lstart="]).split("\n").map(line => {
-    const fields = /^\s*(\d+)\s+(\S+)\s+(\S.*)$/.exec(line);
+  const list = output("ps", ["-ax", "-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "lstart="]).split("\n").map(line => {
+    const fields = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S.*)$/.exec(line);
     if (!fields) throw new Error(`Unexpected ps output: ${line}`);
-    return { pid: Number(fields[1]), state: fields[2], start: fields[3] };
+    return { pid: Number(fields[1]), group: Number(fields[2]), state: fields[3], start: fields[4] };
   });
   // A sandbox may hide other processes instead of failing.
   if (![1, process.pid].every(pid => list.some(p => p.pid === pid)) || sessionOf(1) === undefined) throw new Error("Processes of this host are not visible; consumers cannot be verified from a sandbox");
@@ -72,8 +76,8 @@ function output(command: string, args: string[]): string {
   if (p.error || p.status !== 0) throw new Error(`${command} failed: ${p.error?.message || p.stderr}`);
   return p.stdout.trimEnd();
 }
-function exists(pid: number): boolean {
-  try { process.kill(pid, 0); return true; } catch (error: any) { return error.code !== "ESRCH"; }
+function groupExists(id: number): boolean {
+  try { process.kill(-id, 0); return true; } catch (error: any) { return error.code !== "ESRCH"; }
 }
 
 let getsid: ((pid: number) => number) | undefined;

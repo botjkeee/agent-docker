@@ -33,7 +33,7 @@ function value(args: string[], option: string): string { const v = args.shift();
 async function locked(r: Registry, t: Transaction, nonblocking = false): Promise<unknown> {
   const file = join(r.dir, t.options.name + ".lock");
   const lock = process.platform === "darwin" ? lockCommand(file, nonblocking ? 0 : 900) : ["flock", "--exclusive", ...(nonblocking ? ["--nonblock", "--conflict-exit-code", "75"] : ["--wait", "900"]), "--close", file];
-  const p = Bun.spawn([...lock, process.execPath, cli, "_tx", JSON.stringify(t)], { env: { ...process.env, AGENT_DOCKER_LOCKED: "1", AGENT_DOCKER_ENDPOINT: endpoint() }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const p = Bun.spawn([...lock, process.execPath, cli, "_tx", JSON.stringify({ ...t, daemon: r.daemon })], { env: { ...process.env, AGENT_DOCKER_LOCKED: "1", AGENT_DOCKER_ENDPOINT: endpoint() }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   if (code === 75 && nonblocking) return { environment: t.options.name, busy: true };
   if (code !== 0) throw new Error(err.trim() || `Transaction failed (${code})`);
@@ -50,7 +50,12 @@ async function run(r: Registry, o: Options): Promise<number> {
     signal ||= name === "SIGINT" ? 130 : 143;
     // A repeated signal force-kills a command that ignored the first one. Nothing else runs in the session until it exits.
     if (repeated && command?.exitCode !== null) return;
-    for (const pid of sessionMembers()) { try { process.kill(pid, repeated ? "SIGKILL" : name); } catch { /* exited */ } }
+    let members: number[];
+    try { members = sessionMembers(); } catch (error) {
+      console.error(`Signalling only the command itself: ${error}`);
+      members = command ? [command.pid] : [];
+    }
+    for (const pid of members) { try { process.kill(pid, repeated ? "SIGKILL" : name); } catch { /* exited */ } }
   }
   process.on("SIGINT", interrupted); process.on("SIGTERM", interrupted);
   let acquired = false, code = 1;
@@ -58,7 +63,7 @@ async function run(r: Registry, o: Options): Promise<number> {
     await locked(r, { action: "acquire", options: o, lease: l });
     acquired = true;
     if (!signal) {
-      command = Bun.spawn(o.command, { env: { ...dockerEnvironment(), AGENT_DOCKER_ENV: o.name, AGENT_DOCKER_LEASE: l.token }, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+      command = Bun.spawn(o.command, { env: { ...dockerEnvironment(), AGENT_DOCKER_ENV: o.name, AGENT_DOCKER_LEASE: l.token, ...(process.platform === "darwin" ? { AGENT_DOCKER_ENDPOINT: endpoint() } : {}) }, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
       code = await command.exited;
     }
   } finally {
@@ -83,12 +88,15 @@ async function main(): Promise<number> {
     process.on("SIGINT", forward); process.on("SIGTERM", forward);
     return await p.exited;
   }
-  const r = registry(await docker(["info", "--format", "{{.ID}}"]));
+  const daemon = await docker(["info", "--format", "{{.ID}}"]);
   if (action === "_tx") {
     if (process.env.AGENT_DOCKER_LOCKED !== "1") throw new Error("Internal transaction requires a lock");
-    const t: Transaction = JSON.parse(args[0]); environmentName(t.options.name);
-    console.log(JSON.stringify(await transaction(r, t))); return 0;
+    const t: Transaction & { daemon: string } = JSON.parse(args[0]); environmentName(t.options.name);
+    // The lock belongs to the registry of that daemon.
+    if (t.daemon !== daemon) throw new Error("Another Docker daemon answers now; refusing to change its environments without their lock");
+    console.log(JSON.stringify(await transaction(registry(daemon), t))); return 0;
   }
+  const r = registry(daemon);
   if (action === "port") {
     if (args.length !== 3) throw new Error("port requires ENV SERVICE PORT");
     const [name, service, number] = args;
