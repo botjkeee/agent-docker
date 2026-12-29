@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { endpoint } from "../src/docker.ts";
 
 const ad = join(homedir(), ".local/bin/agent-docker");
 const name = `installed-smoke-${randomUUID().slice(0, 8)}`;
@@ -22,9 +23,7 @@ writeFileSync(compose, JSON.stringify({
 
 function run(...args: string[]) { return spawnSync(ad, args, { encoding: "utf8", timeout: 180_000 }); }
 function ok(p: ReturnType<typeof run>, step: string): string { if (p.status !== 0) throw new Error(`${step}: ${p.stderr || p.stdout}`); return p.stdout.trim(); }
-// On macOS the utility uses the socket of the current Docker context.
-const host = process.platform === "darwin" ? [] : ["--host", "unix:///var/run/docker.sock"];
-function docker(...args: string[]): string { return ok(spawnSync("docker", [...host, ...args], { encoding: "utf8" }), args[0]); }
+function docker(...args: string[]): string { return ok(spawnSync("docker", ["--host", endpoint(), ...args], { encoding: "utf8" }), args[0]); }
 function status() { return JSON.parse(ok(run("status", name, "--json"), "status")); }
 function containers(): string[] { return docker("ps", "-aq", "--filter", `label=com.docker.compose.project=ad-${name}`).split("\n").filter(Boolean); }
 function check(condition: boolean, message: string): void { if (!condition) throw new Error(`FAIL: ${message}`); console.log(`ok: ${message}`); }

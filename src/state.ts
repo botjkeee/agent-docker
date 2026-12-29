@@ -48,7 +48,7 @@ function validRuntime(r: Runtime): boolean {
 function validLease(l: Lease): boolean {
   if (!l || !uuid(l.token) || typeof l.consumer !== "string" || !l.consumer.trim() || !validDate(l.created)) return false;
   if (l.reason !== undefined) return typeof l.reason === "string" && !!l.reason.trim() && l.session === undefined;
-  return !!l.session && Number.isSafeInteger(l.session.id) && l.session.id > 1 && /^[1-9][0-9]*$/.test(l.session.start) && uuid(l.session.boot);
+  return !!l.session && Number.isSafeInteger(l.session.id) && l.session.id > 1 && typeof l.session.start === "string" && /^[1-9][0-9]*$/.test(l.session.start) && uuid(l.session.boot);
 }
 export function save(r: Registry, m: Manifest): void { atomic(statePath(r, m.name), m); }
 export function forget(r: Registry, name: string): void { unlinkSync(statePath(r, name)); }

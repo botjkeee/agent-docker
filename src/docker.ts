@@ -6,11 +6,11 @@ import { hash, atomic, type Registry } from "./state.ts";
 import { dockerEndpoint } from "./macos.ts";
 
 let selected: string | undefined;
-// Only a local socket: on Linux always the system one, on macOS that of the current Docker context. A transaction
-// keeps the endpoint of the command that started it, even if the user switches the context meanwhile.
+// Only a local socket: on Linux always the system one, on macOS that of the current Docker context. Everything
+// started by a command, its transactions and nested calls, keeps its endpoint even if the user switches the context.
 export function endpoint(): string {
   if (process.platform !== "darwin") return "unix:///var/run/docker.sock";
-  selected ??= (process.env.AGENT_DOCKER_LOCKED === "1" && process.env.AGENT_DOCKER_ENDPOINT) || dockerEndpoint();
+  selected ??= process.env.AGENT_DOCKER_ENDPOINT || dockerEndpoint();
   if (!/^unix:\/\/\/./.test(selected)) throw new Error(`Docker endpoint ${selected} is not a local unix socket; select a local context with docker context use`);
   return selected;
 }
@@ -37,7 +37,7 @@ function failure(args: string[], code: number, err: string): Error {
   if (!/all predefined address pools have been fully subnetted|could not find an available, non-overlapping IPv4 address pool/.test(err)) return new Error(message);
   return new Error(`Docker has no free addresses for a new network: every existing network, including those of saved stopped environments, holds a range.
 "agent-docker gc" shows what will be removed and when; "agent-docker gc --apply" removes only what is already due. To keep working now, join a suitable saved environment with --reuse.
-If this repeats, ask the host administrator to add smaller ranges through default-address-pools in /etc/docker/daemon.json. Do not run docker network prune or docker system prune: they delete networks saved by other tasks.
+If this repeats, ask the host administrator to add smaller ranges through default-address-pools in ${process.platform === "darwin" ? "the Docker Engine settings of OrbStack or Docker Desktop" : "/etc/docker/daemon.json"}. Do not run docker network prune or docker system prune: they delete networks saved by other tasks.
 ${message}`);
 }
 export function ownership(r: Registry, name: string): Record<string, string> {

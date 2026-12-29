@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fakeMacos } from "./fake-macos.ts";
+import { endpoint } from "../src/docker.ts";
 
 const root = mkdtempSync(join(tmpdir(), "agent-docker-e2e-"));
 const state = join(root, "state");
@@ -13,7 +14,7 @@ const id = randomUUID().slice(0, 8);
 const mac = process.platform === "darwin";
 const real = { ...process.env, AGENT_DOCKER_STATE_DIR: state };
 const env = process.env.FAKE_MACOS ? fakeMacos(join(root, "macos"), real) : real;
-const host = mac ? spawnSync("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], { encoding: "utf8" }).stdout.trim() : "unix:///var/run/docker.sock";
+const host = endpoint();
 const children: ReturnType<typeof Bun.spawn>[] = [];
 const foreignContainers: string[] = [];
 const retainedVolumes: string[] = [];
@@ -418,7 +419,7 @@ test("built images use isolated tags and expire with their stopped environment",
     const remaining = managedImages(f.name);
     expect(remaining, remaining.map(image => docker("image", "inspect", "--format", "{{json .RepoTags}} {{json .RepoDigests}} {{json .Config.Labels}}", image)).join("\n")).toHaveLength(0);
   }
-  expect(spawnSync("docker", ["image", "inspect", `e2e-should-not-overwrite:${id}`]).status).not.toBe(0);
+  expect(spawnSync("docker", ["--host", host, "image", "inspect", `e2e-should-not-overwrite:${id}`]).status).not.toBe(0);
 }, 120_000);
 
 test("an image used by a stopped foreign container is retained until it is unused", () => {
@@ -476,11 +477,14 @@ test("invalid session identity in state fails closed rather than expiring a cons
   const path = stateFile(f.name), original = readFileSync(path, "utf8");
   const corrupted = JSON.parse(original);
   delete corrupted.leases[0].reason;
-  corrupted.leases[0].session = { id: -1, start: "0", boot: randomUUID() };
-  writeFileSync(path, JSON.stringify(corrupted));
-  const result = call("gc", f.name, "--apply");
-  expect(result.status).not.toBe(0);
-  expect(ownedContainers(f.name)).toHaveLength(1);
+  for (const session of [{ id: -1, start: "0", boot: randomUUID() }, { id: process.pid, start: 1, boot: randomUUID() }]) {
+    corrupted.leases[0].session = session;
+    writeFileSync(path, JSON.stringify(corrupted));
+    const result = call("gc", f.name, "--apply");
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("Invalid state");
+    expect(docker("inspect", "-f", "{{.State.Running}}", ownedContainers(f.name)[0])).toBe("true");
+  }
   writeFileSync(path, original);
   expect(call("release", f.name, "--lease", token).status).toBe(0);
 }, 120_000);
@@ -497,7 +501,7 @@ test("disposable anonymous volumes do not accumulate", () => {
   expect(call("release", f.name, "--lease", token).status).toBe(0);
   expect(JSON.parse(docker("volume", "inspect", anonymous))[0].Name).toBe(anonymous);
   expire(f.name);
-  expect(spawnSync("docker", ["volume", "inspect", anonymous]).status).not.toBe(0);
+  expect(spawnSync("docker", ["--host", host, "volume", "inspect", anonymous]).status).not.toBe(0);
 }, 120_000);
 
 test("a foreign container inheriting image labels is never mistaken for an owned service", () => {
@@ -694,9 +698,10 @@ test("the limit is rechecked right before removal and never applied to a single 
   m.idleSince = new Date(Date.now() - 50 * 3600_000).toISOString();
   writeFileSync(path, JSON.stringify(m));
   // One step of a full sweep, as the sweep reaches this environment.
-  const sweep = () => {
+  const sweep = (daemon = m.daemon) => {
     const options = { name: f.name, files: [], consumer: "e2e", reuse: false, disposable: false, command: [], apply: true, json: false };
-    const p = spawnSync(process.execPath, [cli, "_tx", JSON.stringify({ action: "gc", options, limit: true })], { env: { ...env, AGENT_DOCKER_LOCKED: "1" }, encoding: "utf8", timeout: 120_000 });
+    const p = spawnSync(process.execPath, [cli, "_tx", JSON.stringify({ action: "gc", options, limit: true, daemon })], { env: { ...env, AGENT_DOCKER_LOCKED: "1" }, encoding: "utf8", timeout: 120_000 });
+    if (daemon !== m.daemon) return p;
     expect(p.status, p.stderr).toBe(0);
     return JSON.parse(p.stdout);
   };
@@ -708,6 +713,11 @@ test("the limit is rechecked right before removal and never applied to a single 
     expect(sweep().retained).toBe(true);
     stopped(f.name);
     savedManifest(fillers[0], 60_000);
+    // The lock was taken for another daemon, for example the socket was switched meanwhile.
+    const foreign = sweep("another-daemon");
+    expect(foreign.status).toBe(1);
+    expect(foreign.stderr).toContain("Another Docker daemon answers now");
+    expect(ownedContainers(f.name)).toHaveLength(1);
     expect(sweep().removed).toBe(true);
     expect(ownedContainers(f.name)).toHaveLength(0);
   } finally { for (const name of fillers) rmSync(join(state, registryOf().dir, `${name}.json`), { force: true }); }
@@ -769,7 +779,7 @@ test("successful app replacement removes the old build while preserving the Post
   expect(serviceContainer(f.name, "web").Id).not.toBe(old.Id);
   expect(sql(db.Id, "select value from retained")).toBe("42");
   expect(managedImages(f.name)).toHaveLength(1);
-  expect(spawnSync("docker", ["image", "inspect", old.Image]).status).not.toBe(0);
+  expect(spawnSync("docker", ["--host", host, "image", "inspect", old.Image]).status).not.toBe(0);
   await healthy(f.name);
   expect(call("release", f.name, "--lease", JSON.parse(p.stdout).lease).status).toBe(0);
   stopped(f.name); expire(f.name);
@@ -814,7 +824,7 @@ test("failed replacement startup retains the previous accepted image and DB data
   expect(serviceContainer(f.name, "db").Id).toBe(db.Id);
   expect(sql(db.Id, "select value from retained")).toBe("44");
   expect(managedImages(f.name)).toHaveLength(1);
-  expect(spawnSync("docker", ["image", "inspect", old.Image]).status).not.toBe(0);
+  expect(spawnSync("docker", ["--host", host, "image", "inspect", old.Image]).status).not.toBe(0);
   expect(call("release", f.name, "--lease", token).status).toBe(0);
   expire(f.name);
 }, 120_000);

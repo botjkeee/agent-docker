@@ -3,7 +3,7 @@
 Управление временными Docker Compose окружениями на общей машине, где одновременно работают несколько веток или агентов. Дополнительных библиотек нет, нужны Bun и Docker с Compose:
 
 - **Linux**: `flock`, `setsid` и доступ к локальному `/var/run/docker.sock`. `run` и `gc` работают только в хостовом PID namespace: потребитель из песочницы с собственным PID namespace невидим для GC, поэтому такие запуски отклоняются.
-- **macOS**: всё остальное есть в системе (`lockf`, `ps`, `sysctl`). Подходят OrbStack, Docker Desktop, Colima и другие Docker с локальным unix-сокетом. Из песочницы, которая запрещает `ps` или скрывает чужие процессы, `run` и `gc` отклоняются.
+- **macOS**: всё остальное есть в системе (`lockf`, `ps`, `sysctl`). Подходят OrbStack, Docker Desktop, Colima и другие Docker с локальным unix-сокетом. Из песочницы, которая запрещает `ps` или скрывает чужие процессы, `run`, `gc` и проверка потребителей в `status` отклоняются. Не запускайте `gc` там, где видна только часть процессов: распознать это удаётся не всегда.
 
 ## Установка
 
@@ -32,7 +32,7 @@ systemctl --user enable --now agent-docker-gc.timer agent-docker-cache-gc.timer
 
 Команды установки те же. Если Bun ещё нет: `curl -fsSL https://bun.sh/install | bash`. Чтобы `agent-docker` находился в терминале, добавьте `export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"` в `~/.zshrc`.
 
-Сокет берётся из текущего контекста Docker (`docker context show`). Принимается только локальный `unix://`, контексты `tcp://` и `ssh://` отклоняются; `DOCKER_HOST` и `DOCKER_CONTEXT` не учитываются. Начатый `run` работает с тем Docker, с которым начал, даже если контекст переключили. Остальные команды и автоуборка видят только окружения Docker из текущего контекста.
+Сокет берётся из текущего контекста Docker (`docker context show`). Принимается только локальный `unix://`, контексты `tcp://` и `ssh://` отклоняются; `DOCKER_HOST` и `DOCKER_CONTEXT` не учитываются. Начатый `run` и вызовы `agent-docker` внутри его команды работают с тем Docker, с которым он начал, даже если контекст переключили. Остальные команды и автоуборка видят только окружения Docker из текущего контекста.
 
 Автоматическая уборка через launchd, пока пользователь в системе:
 
@@ -46,7 +46,7 @@ launchctl kickstart "gui/$(id -u)/dev.datalouna.agent-docker.gc"   # прове�
 cat ~/Library/Logs/agent-docker-gc.log
 ```
 
-В журнале остаётся вывод последнего прохода. Если Docker не запущен, проход завершается ошибкой и повторяется через 15 минут. `docker` и `bun` ищутся в `~/.local/bin`, `~/.bun/bin`, `~/.orbstack/bin`, `/opt/homebrew/bin`, `/usr/local/bin` и системных каталогах; для других мест поправьте `PATH` в plist. Отключение: `launchctl bootout "gui/$(id -u)/dev.datalouna.agent-docker.gc"`, так же для `cache-gc`, затем удалите оба plist.
+В журнале остаётся вывод последнего прохода. Если Docker не запущен, проход завершается ошибкой; `gc` повторится через 15 минут, `cache-gc` — на следующий день в 12:00. `docker` и `bun` ищутся в `~/.local/bin`, `~/.bun/bin`, `~/.orbstack/bin`, `~/.docker/bin`, `/opt/homebrew/bin`, `/usr/local/bin` и системных каталогах; для других мест поправьте `PATH` в plist. Отключение: `launchctl bootout "gui/$(id -u)/dev.datalouna.agent-docker.gc"`, так же для `cache-gc`, затем удалите оба plist.
 
 ## Если у Docker кончились сети
 
