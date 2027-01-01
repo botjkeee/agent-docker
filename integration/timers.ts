@@ -1,21 +1,29 @@
 // Cleanup timers: systemd user units on Linux, launchd jobs on macOS. What belongs to the user stays: a file is replaced
-// only while it equals the one of some release, and a timer that already exists keeps its enabled state.
-import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
+// only while it equals the one of some release, and a timer that already exists keeps its enabled state. A timer is
+// switched on when its file is created; its name waits in timers.pending until that has succeeded, so the next run
+// completes one that was cut short or whose command failed.
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { atomic } from "./release.ts";
 
-export type TimerContext = { home: string; release: string; releases: string; platform: "linux" | "darwin"; env: Record<string, string | undefined>; uid: number };
+export type TimerContext = { home: string; release: string; releases: string; pending: string; platform: "linux" | "darwin"; env: Record<string, string | undefined>; uid: number };
 
-// Returns warnings; none of them fails the installation.
+// Returns warnings; nothing here fails the installation.
 export function applyTimers(c: TimerContext): string[] {
-  const reason = c.platform === "linux" ? noSystemd(c) : ["launchctl", "docker"].filter(name => !program(c, name)).map(name => `${name} is not in PATH`)[0];
-  if (reason) return [`cleanup timers were not set up (${reason}); run "agent-docker gc --apply" by hand, and "bun ${c.home}/.local/share/agent-docker/current/scripts/install.ts" to set them up later`];
-  return c.platform === "linux" ? systemd(c) : launchd(c);
+  try {
+    const reason = c.platform === "linux" ? noSystemd(c) : ["launchctl", "docker"].filter(name => !program(c, name)).map(name => `${name} is not in PATH`)[0];
+    return reason ? [skipped(c, reason)] : c.platform === "linux" ? systemd(c) : launchd(c);
+  } catch (error: any) { return [skipped(c, error.message || String(error))]; }
+}
+function skipped(c: TimerContext, reason: string): string {
+  return `cleanup timers were not set up (${reason}); run "agent-docker gc --apply" by hand, and "bun ${c.home}/.local/share/agent-docker/current/scripts/install.ts" to set them up later`;
 }
 
 function noSystemd(c: TimerContext): string | undefined {
-  // The units call sg by this path.
+  // The units call sg by this path, and sg hands "%h/.local/bin/agent-docker …" to a shell as one line.
   const sg = c.env.AGENT_DOCKER_SG ?? "/usr/bin/sg";
+  if (/\s/.test(c.home)) return "the units cannot pass a home path with whitespace to sg";
   if (!program(c, "systemctl")) return "systemctl is not in PATH";
   if (call(c, ["systemctl", "--user", "show-environment"]).failed) return "systemctl --user does not answer";
   if (!program(c, "docker")) return "docker is not in PATH";
@@ -25,24 +33,44 @@ function noSystemd(c: TimerContext): string | undefined {
 }
 
 function systemd(c: TimerContext): string[] {
-  const files = place(c, "systemd", join(c.home, ".config/systemd/user"));
-  const commands = [
-    ...(files.some(file => file.change === "created" || file.change === "updated") ? [["systemctl", "--user", "daemon-reload"]] : []),
-    ...files.filter(file => file.change === "created" && file.name.endsWith(".timer")).map(file => ["systemctl", "--user", "enable", "--now", file.name]),
-  ];
-  return [...edited(files), ...commands.flatMap(command => failure(c, command))];
+  const files = place(c, "systemd", join(c.home, ".config/systemd/user")), timers = due(c, files.filter(file => file.name.endsWith(".timer")));
+  setPending(c, timers.map(file => file.name));
+  const reload = timers.length || files.some(file => file.change === "created" || file.change === "updated") ? failure(c, ["systemctl", "--user", "daemon-reload"]) : [];
+  return [...edited(files), ...reload, ...timers.flatMap(file => switchOn(c, file, [["systemctl", "--user", "enable", "--now", file.name]]))];
 }
 
 function launchd(c: TimerContext): string[] {
   mkdirSync(join(c.home, "Library/Logs"), { recursive: true });
-  const files = place(c, "launchd", join(c.home, "Library/LaunchAgents")), domain = `gui/${c.uid}`;
-  return [...edited(files), ...files.flatMap(file => {
+  const files = place(c, "launchd", join(c.home, "Library/LaunchAgents")), domain = `gui/${c.uid}`, wanted = due(c, files);
+  const plans = files.flatMap(file => {
     const job = `${domain}/${file.name.replace(/\.plist$/, "")}`, load = ["launchctl", "bootstrap", domain, file.path];
-    if (file.change === "created") return failure(c, load);
-    // A job the user unloaded stays unloaded.
-    if (file.change === "updated" && !call(c, ["launchctl", "print", job]).failed) return [...failure(c, ["launchctl", "bootout", job]), ...failure(c, load)];
-    return [];
-  })];
+    if (file.change === "created") return [{ file, commands: [load] }];
+    if (file.change !== "updated" && !wanted.includes(file)) return [];
+    // A loaded job is loaded anew. One the user unloaded stays unloaded; one this installer unloaded is wanted.
+    if (!call(c, ["launchctl", "print", job]).failed) return [{ file, commands: [["launchctl", "bootout", job], load] }];
+    return wanted.includes(file) ? [{ file, commands: [load] }] : [];
+  });
+  setPending(c, plans.map(plan => plan.file.name));
+  return [...edited(files), ...plans.flatMap(plan => switchOn(c, plan.file, plan.commands))];
+}
+
+// What has to be switched on whatever its state is: created now, or named by a run that did not get that far.
+function due(c: TimerContext, files: Placed[]): Placed[] {
+  const names = pending(c);
+  return files.filter(file => file.change === "created" || (file.change !== "edited" && names.includes(file.name)));
+}
+function pending(c: TimerContext): string[] {
+  try { const names: unknown = JSON.parse(readFileSync(c.pending, "utf8")); return Array.isArray(names) ? names : []; } catch { return []; }
+}
+// Written before the first command that changes anything.
+function setPending(c: TimerContext, names: string[]): void {
+  if (names.length) atomic(c.pending, JSON.stringify(names) + "\n", 0o600); else rmSync(c.pending, { force: true });
+}
+// The last command is the one that switches the timer on: once it succeeds, the name leaves timers.pending.
+function switchOn(c: TimerContext, file: Placed, commands: string[][]): string[] {
+  const failures = commands.map(command => failure(c, command));
+  if (!failures.at(-1)!.length) setPending(c, pending(c).filter(name => name !== file.name));
+  return failures.flat();
 }
 
 type Placed = { name: string; path: string; change: "created" | "updated" | "same" | "edited" };
@@ -50,10 +78,13 @@ function place(c: TimerContext, kind: "systemd" | "launchd", to: string): Placed
   const from = join(c.release, "integration", kind);
   mkdirSync(to, { recursive: true });
   return readdirSync(from).sort().map(name => {
-    const path = join(to, name), fresh = readFileSync(join(from, name)), present = existsSync(path) ? readFileSync(path) : undefined;
+    const path = join(to, name), fresh = readFileSync(join(from, name)), found = lstatSync(path, { throwIfNoEntry: false });
+    // A link, a dangling one too, is the user's.
+    if (found?.isSymbolicLink()) return { name, path, change: "edited" };
+    const present = found ? readFileSync(path) : undefined;
     if (present?.equals(fresh)) return { name, path, change: "same" };
     if (present && !readdirSync(c.releases).some(release => sameFile(join(c.releases, release, "integration", kind, name), present))) return { name, path, change: "edited" };
-    // The rename replaces a link instead of writing through it; a link under the temporary name is removed itself.
+    // A link under the temporary name is removed itself, and the copy is created anew.
     const temporary = `${path}.tmp`;
     rmSync(temporary, { force: true });
     copyFileSync(join(from, name), temporary, constants.COPYFILE_EXCL);

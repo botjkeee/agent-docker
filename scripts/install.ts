@@ -23,7 +23,7 @@ function main(): number {
     return child.status ?? 1;
   }
   const o = install(p, s, process.execPath);
-  const warnings = applyTimers({ home, release: join(p.releases, o.revision), releases: p.releases, platform: process.platform as "linux" | "darwin", env: process.env, uid: process.getuid!() });
+  const warnings = applyTimers({ home, release: join(p.releases, o.revision), releases: p.releases, pending: p.pending, platform: process.platform as "linux" | "darwin", env: process.env, uid: process.getuid!() });
   console.log(`${o.action} ${o.revision} (${o.version})`);
   for (const warning of warnings) console.log(`warning: ${warning}`);
   return 0;

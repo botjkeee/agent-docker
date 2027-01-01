@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { applyTimers, type TimerContext } from "../integration/timers.ts";
@@ -18,15 +18,28 @@ function host(platform: "linux" | "darwin", scripts: Record<string, string | und
   for (const path of [home, bin, join(releases, ".staging-left")]) mkdirSync(path, { recursive: true });
   const imitations: Record<string, string | undefined> = { systemctl: "", launchctl: '[ "$1" != print ]', docker: "", id: "echo adm docker", sg: "", ...scripts };
   for (const [name, script] of Object.entries(imitations)) if (script !== undefined) command(bin, name, `echo "${name} $*" >> '${journal}'\n${script}`);
-  const c: TimerContext = { home, release: release(releases, "new"), releases, platform, env: { PATH: bin, AGENT_DOCKER_SG: join(bin, "sg") }, uid: 501 };
+  const c: TimerContext = { home, release: release(releases, "new"), releases, pending: join(dir, "timers.pending"), platform, env: { PATH: bin, AGENT_DOCKER_SG: join(bin, "sg") }, uid: 501 };
   // Every call since the previous reading.
   function calls(): string[] {
     const lines = existsSync(journal) ? readFileSync(journal, "utf8").trim().split("\n") : [];
     rmSync(journal, { force: true });
     return lines;
   }
-  return { c, calls, to: join(home, platform === "linux" ? ".config/systemd/user" : "Library/LaunchAgents"), kind: platform === "linux" ? "systemd" : "launchd" };
+  return { c, calls, bin, to: join(home, platform === "linux" ? ".config/systemd/user" : "Library/LaunchAgents"), kind: platform === "linux" ? "systemd" : "launchd" };
 }
+// The imitations have no PATH of their own, so their scripts use what sh has built in and "${0%/*}", the directory they lie in.
+function listed(c: TimerContext): unknown { return existsSync(c.pending) ? JSON.parse(readFileSync(c.pending, "utf8")) : "no file"; }
+// Writes down what timers.pending holds at every call that changes something.
+const watching = 'case "$1$2" in print*|--usershow-environment) ;; *) names=; read -r names < "${0%/*}/../timers.pending"; echo "$names" >> "${0%/*}/seen";; esac';
+// launchctl that remembers which jobs are loaded and loads none while "broken" lies next to it.
+const remembering = `loaded="\${0%/*}/loaded-"
+case "$1" in
+  print) [ -e "$loaded\${2##*/}" ];;
+  bootout) [ -e "$loaded\${2##*/}" ] || exit 3; /bin/rm "$loaded\${2##*/}";;
+  bootstrap) job=\${3##*/}; job=\${job%.plist}
+    if [ -e "$loaded$job" ] || [ -e "\${0%/*}/broken" ]; then echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; fi
+    : > "$loaded$job";;
+esac`;
 // A release with the real timer files; a mark makes the named ones differ from every other release.
 function release(releases: string, name: string, marked: string[] = []): string {
   const dir = join(releases, name);
@@ -66,6 +79,15 @@ test("Linux: files of an earlier release are replaced without enabling their tim
   expect(readdirSync(h.to).sort()).toEqual(units);
 });
 
+test("Linux: a service file that was removed is created again and systemd reads it", () => {
+  const h = host("linux");
+  applyTimers(h.c); h.calls();
+  rmSync(join(h.to, units[2]));
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readdirSync(h.to).sort()).toEqual(units);
+  expect(h.calls()).toEqual([...probes, "systemctl --user daemon-reload"]);
+});
+
 test("Linux: an edited file stays, with a warning, and only the timer created now is enabled", () => {
   const h = host("linux"), edited = join(h.to, "agent-docker-gc.timer");
   mkdirSync(h.to, { recursive: true });
@@ -77,15 +99,95 @@ test("Linux: an edited file stays, with a warning, and only the timer created no
   expect(h.calls()).toEqual(probes);
 });
 
-test("Linux: a unit that links into a release is replaced, the release is not written", () => {
-  const h = host("linux"), old = release(h.c.releases, "old", ["systemd/agent-docker-gc.service"]);
-  const target = join(old, "integration/systemd/agent-docker-gc.service"), before = readFileSync(target, "utf8");
+test.each([
+  ["to the same file of a release", (c: TimerContext) => join(c.release, "integration/systemd", units[3])],
+  ["to nothing", (c: TimerContext) => join(c.home, "gone")],
+])("Linux: a timer that is a link %s is the user's: it stays, with a warning, and is not enabled", (_, target) => {
+  const h = host("linux"), link = join(h.to, units[3]);
   mkdirSync(h.to, { recursive: true });
-  symlinkSync(target, join(h.to, "agent-docker-gc.service"));
+  symlinkSync(target(h.c), link);
+  expect(applyTimers(h.c)).toEqual([`${link} was edited and is left as is`]);
+  expect(readlinkSync(link)).toBe(target(h.c));
+  expect(existsSync(join(h.c.home, "gone"))).toBe(false);
+  expect(readFileSync(join(h.c.release, "integration/systemd", units[3]), "utf8")).toBe(readFileSync(join(integration, "systemd", units[3]), "utf8"));
+  expect(h.calls()).toEqual([...probes, "systemctl --user daemon-reload", `systemctl --user enable --now ${units[1]}`]);
+});
+
+test("Linux: a timer named in timers.pending is enabled though its file is in place, and the name goes", () => {
+  const h = host("linux");
+  applyTimers(h.c); h.calls();
+  writeFileSync(h.c.pending, JSON.stringify([units[3], "of-another-release.timer", units[2]]));
   expect(applyTimers(h.c)).toEqual([]);
-  expect(readFileSync(target, "utf8")).toBe(before);
-  expect(lstatSync(join(h.to, "agent-docker-gc.service")).isFile()).toBe(true);
-  expect(readFileSync(join(h.to, "agent-docker-gc.service"), "utf8")).toBe(readFileSync(join(integration, "systemd/agent-docker-gc.service"), "utf8"));
+  expect(h.calls()).toEqual([...probes, "systemctl --user daemon-reload", `systemctl --user enable --now ${units[3]}`]);
+  expect(listed(h.c)).toBe("no file");
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(h.calls()).toEqual(probes);
+});
+
+test("Linux: a timer that could not be enabled stays in timers.pending until a run enables it", () => {
+  const h = host("linux", { systemctl: `[ "$2 $4" != "enable ${units[3]}" ] || [ ! -e "\${0%/*}/broken" ] || { echo denied >&2; exit 1; }` });
+  const enabling = [...probes, "systemctl --user daemon-reload", `systemctl --user enable --now ${units[3]}`];
+  writeFileSync(join(h.bin, "broken"), "");
+  for (const calls of [[...enabling.slice(0, 3), `systemctl --user enable --now ${units[1]}`, enabling[3]], enabling]) {
+    expect(applyTimers(h.c)).toEqual([`"systemctl --user enable --now ${units[3]}" failed: denied`]);
+    expect(h.calls()).toEqual(calls);
+    expect(listed(h.c)).toEqual([units[3]]);
+  }
+  rmSync(join(h.bin, "broken"));
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(h.calls()).toEqual(enabling);
+  expect(listed(h.c)).toBe("no file");
+});
+
+test("Linux: the names are written down before the first command that changes anything and leave one by one", () => {
+  const h = host("linux", { systemctl: watching });
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readFileSync(join(h.bin, "seen"), "utf8").trim().split("\n").map(names => JSON.parse(names))).toEqual([[units[1], units[3]], [units[1], units[3]], [units[3]]]);
+  expect(listed(h.c)).toBe("no file");
+});
+
+test("Linux: an edited timer is not enabled even when timers.pending names it", () => {
+  const h = host("linux"), edited = join(h.to, units[3]);
+  applyTimers(h.c); h.calls();
+  writeFileSync(edited, "[Timer]\nOnCalendar=weekly\n");
+  writeFileSync(h.c.pending, JSON.stringify([units[3]]));
+  expect(applyTimers(h.c)).toEqual([`${edited} was edited and is left as is`]);
+  expect(h.calls()).toEqual(probes);
+  expect(listed(h.c)).toBe("no file");
+});
+
+test.each(["{", '{"0":"agent-docker-gc.timer"}'])("Linux: timers.pending that is no list of names (%s) names nothing", text => {
+  const h = host("linux");
+  applyTimers(h.c); h.calls();
+  writeFileSync(h.c.pending, text);
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(h.calls()).toEqual(probes);
+  expect(listed(h.c)).toBe("no file");
+});
+
+test.each(["my home", "my\thome"])("Linux: timers are skipped when the home path has whitespace (%j)", name => {
+  const h = host("linux"), c = { ...h.c, home: join(h.c.home, name) };
+  mkdirSync(c.home);
+  expect(applyTimers(c)).toEqual(skipped(c, "the units cannot pass a home path with whitespace to sg"));
+  expect(readdirSync(c.home)).toEqual([]);
+  expect(h.calls()).toEqual([]);
+});
+
+test("macOS: whitespace in the home path is no obstacle", () => {
+  const h = host("darwin"), c = { ...h.c, home: join(h.c.home, "my home") };
+  expect(applyTimers(c)).toEqual([]);
+  expect(readdirSync(join(c.home, "Library/LaunchAgents")).sort()).toEqual(jobs.map(job => `${job}.plist`));
+});
+
+test.each([["linux", ".config"], ["darwin", "Library"]] as const)("%s: an error while the timers are set up is one warning of the usual form", (platform, occupied) => {
+  const h = host(platform);
+  writeFileSync(join(h.c.home, occupied), "");
+  const warnings = applyTimers(h.c), [before, after] = skipped(h.c, "\n")[0].split("\n");
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toStartWith(`${before}E`);
+  expect(warnings[0]).toContain(join(h.c.home, occupied));
+  expect(warnings[0]).toEndWith(after);
+  expect(readdirSync(h.c.home)).toEqual([occupied]);
 });
 
 test.each([["linux", units[3]], ["darwin", `${jobs[1]}.plist`]] as const)("%s: a link left under the temporary name of %s is removed, never written through", (platform, name) => {
@@ -175,4 +277,63 @@ test("macOS: a failing launchctl is a warning with the command and what it said"
   const h = host("darwin", { launchctl: 'echo "Bootstrap failed: 5: Input/output error" >&2; exit 5' }), files = jobs.map(job => `${join(h.to, job)}.plist`);
   expect(applyTimers(h.c)).toEqual(files.map(file => `"launchctl bootstrap gui/501 ${file}" failed: Bootstrap failed: 5: Input/output error`));
   expect(readdirSync(h.to).sort()).toEqual(jobs.map(job => `${job}.plist`));
+});
+
+test("macOS: a job that is a link is the user's: it stays, with a warning, and is not loaded", () => {
+  const h = host("darwin"), link = join(h.to, `${jobs[1]}.plist`);
+  mkdirSync(h.to, { recursive: true });
+  symlinkSync(join(h.c.home, "gone"), link);
+  expect(applyTimers(h.c)).toEqual([`${link} was edited and is left as is`]);
+  expect(readlinkSync(link)).toBe(join(h.c.home, "gone"));
+  expect(existsSync(join(h.c.home, "gone"))).toBe(false);
+  expect(h.calls()).toEqual([`launchctl bootstrap gui/501 ${join(h.to, jobs[0])}.plist`]);
+});
+
+test("macOS: a job that was unloaded for an update and could not be loaded again is loaded by the next run", () => {
+  const h = host("darwin", { launchctl: remembering }), job = jobs[1], file = join(h.to, `${job}.plist`);
+  applyTimers({ ...h.c, release: release(h.c.releases, "old", [`launchd/${job}.plist`]) }); h.calls();
+  writeFileSync(join(h.bin, "broken"), "");
+  expect(applyTimers(h.c)).toEqual([`"launchctl bootstrap gui/501 ${file}" failed: Bootstrap failed: 5: Input/output error`]);
+  expect(h.calls()).toEqual([`launchctl print gui/501/${job}`, `launchctl bootout gui/501/${job}`, `launchctl bootstrap gui/501 ${file}`]);
+  expect(listed(h.c)).toEqual([`${job}.plist`]);
+  expect(applyTimers(h.c)).toEqual([`"launchctl bootstrap gui/501 ${file}" failed: Bootstrap failed: 5: Input/output error`]);
+  expect(h.calls()).toEqual([`launchctl print gui/501/${job}`, `launchctl bootstrap gui/501 ${file}`]);
+  expect(listed(h.c)).toEqual([`${job}.plist`]);
+  rmSync(join(h.bin, "broken"));
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(h.calls()).toEqual([`launchctl print gui/501/${job}`, `launchctl bootstrap gui/501 ${file}`]);
+  expect(listed(h.c)).toBe("no file");
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(h.calls()).toEqual([]);
+});
+
+test("macOS: a job named in timers.pending that is loaded is loaded anew", () => {
+  const h = host("darwin", { launchctl: remembering }), job = jobs[0], file = join(h.to, `${job}.plist`);
+  applyTimers(h.c); h.calls();
+  rmSync(file); // the job stays loaded, so the file created again cannot be loaded at once
+  expect(applyTimers(h.c)).toEqual([`"launchctl bootstrap gui/501 ${file}" failed: Bootstrap failed: 5: Input/output error`]);
+  expect(h.calls()).toEqual([`launchctl bootstrap gui/501 ${file}`]);
+  expect(listed(h.c)).toEqual([`${job}.plist`]);
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(h.calls()).toEqual([`launchctl print gui/501/${job}`, `launchctl bootout gui/501/${job}`, `launchctl bootstrap gui/501 ${file}`]);
+  expect(listed(h.c)).toBe("no file");
+});
+
+test("macOS: the names are written down before the first command that changes anything and leave one by one", () => {
+  const h = host("darwin", { launchctl: watching }), names = jobs.map(job => `${job}.plist`);
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readFileSync(join(h.bin, "seen"), "utf8").trim().split("\n").map(seen => JSON.parse(seen))).toEqual([names, [names[1]]]);
+  applyTimers({ ...h.c, release: release(h.c.releases, "next", [`launchd/${names[1]}`]) });
+  expect(readFileSync(join(h.bin, "seen"), "utf8").trim().split("\n").slice(2).map(seen => JSON.parse(seen))).toEqual([[names[1]], [names[1]]]);
+  expect(listed(h.c)).toBe("no file");
+});
+
+test("macOS: an edited job is not loaded even when timers.pending names it", () => {
+  const h = host("darwin"), edited = join(h.to, `${jobs[1]}.plist`);
+  applyTimers(h.c); h.calls();
+  writeFileSync(edited, "<plist/>");
+  writeFileSync(h.c.pending, JSON.stringify([`${jobs[1]}.plist`]));
+  expect(applyTimers(h.c)).toEqual([`${edited} was edited and is left as is`]);
+  expect(h.calls()).toEqual([]);
+  expect(listed(h.c)).toBe("no file");
 });

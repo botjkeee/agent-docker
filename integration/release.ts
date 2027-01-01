@@ -7,11 +7,11 @@ import { spawnSync } from "node:child_process";
 
 export class Refusal extends Error {}
 
-export type Paths = { base: string; releases: string; current: string; record: string; lock: string; launcher: string; stateDirs: string[] };
+export type Paths = { base: string; releases: string; current: string; record: string; pending: string; lock: string; launcher: string; stateDirs: string[] };
 export function paths(home: string, env: Record<string, string | undefined>): Paths {
   const base = join(home, ".local/share/agent-docker"), state = join(home, ".local/state/agent-docker");
   const other = env.AGENT_DOCKER_STATE_DIR ? resolve(env.AGENT_DOCKER_STATE_DIR) : state;
-  return { base, releases: join(base, "releases"), current: join(base, "current"), record: join(base, "install.json"), lock: join(base, "install.lock"), launcher: join(home, ".local/bin/agent-docker"), stateDirs: other === state ? [state] : [state, other] };
+  return { base, releases: join(base, "releases"), current: join(base, "current"), record: join(base, "install.json"), pending: join(base, "timers.pending"), lock: join(base, "install.lock"), launcher: join(home, ".local/bin/agent-docker"), stateDirs: other === state ? [state] : [state, other] };
 }
 
 export type Source = { dir: string; revision: string; version: string; kind: "clone" | "archive" | "release" };
@@ -132,7 +132,7 @@ function newer(installed: string, offered: string): boolean {
 function real(path: string): string | undefined { try { return realpathSync(path); } catch { return undefined; } }
 // What lies under the temporary name, a link too, is removed itself and the file is created anew: nothing is written
 // through a link.
-function atomic(path: string, text: string, mode: number): void {
+export function atomic(path: string, text: string, mode: number): void {
   const temporary = `${path}.tmp`;
   rmSync(temporary, { force: true });
   writeFileSync(temporary, text, { flag: "wx" });
