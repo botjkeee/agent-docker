@@ -1,6 +1,6 @@
 // Cleanup timers: systemd user units on Linux, launchd jobs on macOS. What belongs to the user stays: a file is replaced
 // only while it equals the one of some release, and a timer that already exists keeps its enabled state.
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -53,9 +53,10 @@ function place(c: TimerContext, kind: "systemd" | "launchd", to: string): Placed
     const path = join(to, name), fresh = readFileSync(join(from, name)), present = existsSync(path) ? readFileSync(path) : undefined;
     if (present?.equals(fresh)) return { name, path, change: "same" };
     if (present && !readdirSync(c.releases).some(release => sameFile(join(c.releases, release, "integration", kind, name), present))) return { name, path, change: "edited" };
-    // The rename replaces a link instead of writing through it.
+    // The rename replaces a link instead of writing through it; a link under the temporary name is removed itself.
     const temporary = `${path}.tmp`;
-    copyFileSync(join(from, name), temporary);
+    rmSync(temporary, { force: true });
+    copyFileSync(join(from, name), temporary, constants.COPYFILE_EXCL);
     renameSync(temporary, path);
     return { name, path, change: present ? "updated" : "created" };
   });

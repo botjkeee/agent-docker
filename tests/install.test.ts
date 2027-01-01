@@ -258,6 +258,18 @@ test("what an interrupted switch or write left behind does not get in the way", 
   expect(readdirSync(dirname(l.launcher))).toEqual(["agent-docker"]);
 });
 
+test("a link left under a temporary name is removed, never written through", () => {
+  const home = directory("home"), l = layout(home), r = revision(1), kept = join(directory("elsewhere"), "kept");
+  mkdirSync(dirname(l.launcher), { recursive: true }); mkdirSync(l.base, { recursive: true });
+  writeFileSync(kept, "kept", { mode: 0o600 });
+  symlinkSync(kept, l.launcher + ".tmp"); symlinkSync(kept + ".gone", l.record + ".tmp");
+  expect(outcome(installer(tree("1.1.0"), home, ["--revision", r]))).toBe(`installed ${r} (1.1.0)`);
+  expect([readFileSync(kept, "utf8"), mode(kept), existsSync(kept + ".gone")]).toEqual(["kept", 0o600, false]);
+  expect([l.launcher, l.record].map(path => lstatSync(path).isFile())).toEqual([true, true]);
+  expect([mode(l.launcher), mode(l.record)]).toEqual([0o755, 0o600]);
+  expect(readdirSync(dirname(l.launcher))).toEqual(["agent-docker"]);
+});
+
 test.each([
   ['console.log("agent-docker 1.1.0 (unknown)");', `answers "agent-docker 1.1.0 (unknown)" instead of "agent-docker 1.1.0 (${revision(1)})"`],
   ['console.error("broken"); process.exit(3);', "--version failed: broken"],

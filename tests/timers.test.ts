@@ -88,6 +88,18 @@ test("Linux: a unit that links into a release is replaced, the release is not wr
   expect(readFileSync(join(h.to, "agent-docker-gc.service"), "utf8")).toBe(readFileSync(join(integration, "systemd/agent-docker-gc.service"), "utf8"));
 });
 
+test.each([["linux", units[3]], ["darwin", `${jobs[1]}.plist`]] as const)("%s: a link left under the temporary name of %s is removed, never written through", (platform, name) => {
+  const h = host(platform), kept = join(h.c.home, "kept");
+  mkdirSync(h.to, { recursive: true });
+  writeFileSync(kept, "kept");
+  symlinkSync(kept, join(h.to, `${name}.tmp`));
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readFileSync(kept, "utf8")).toBe("kept");
+  expect(lstatSync(join(h.to, name)).isFile()).toBe(true);
+  expect(readFileSync(join(h.to, name), "utf8")).toBe(readFileSync(join(integration, h.kind, name), "utf8"));
+  expect(readdirSync(h.to).sort()).toEqual(platform === "linux" ? units : jobs.map(job => `${job}.plist`));
+});
+
 test.each([
   ["systemctl is not in PATH", { systemctl: undefined }, []],
   ["systemctl --user does not answer", { systemctl: "exit 1" }, ["systemctl --user show-environment"]],

@@ -111,10 +111,13 @@ function newer(installed: string, offered: string): boolean {
   return i >= 0 && a[i] > b[i];
 }
 function real(path: string): string | undefined { try { return realpathSync(path); } catch { return undefined; } }
+// What lies under the temporary name, a link too, is removed itself and the file is created anew: nothing is written
+// through a link.
 function atomic(path: string, text: string, mode: number): void {
   const temporary = `${path}.tmp`;
-  writeFileSync(temporary, text);
-  chmodSync(temporary, mode); // a mode given on writing is cut by umask and skipped for a file an interrupted run left
+  rmSync(temporary, { force: true });
+  writeFileSync(temporary, text, { flag: "wx" });
+  chmodSync(temporary, mode); // a mode given on writing is cut by umask
   renameSync(temporary, path);
 }
 // What the command prints, or why it printed nothing.
