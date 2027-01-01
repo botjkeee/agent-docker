@@ -541,7 +541,7 @@ test("a second installer refuses at once while the first one holds the lock", as
     expect(new TextDecoder().decode((await holder.stdout.getReader().read()).value)).toBe("held\n");
     const started = Date.now(), p = installer(tree("1.1.0"), home, ["--revision", revision(1)]);
     expect(p.status).toBe(1);
-    expect(p.stderr).toBe("another agent-docker installation is running\n");
+    expect(p.stderr).toEndWith("another agent-docker installation is running\n"); // the real lockf of macOS says its own line first
     expect(p.stdout).toBe("");
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(readdirSync(l.base)).toEqual(["install.lock"]);
