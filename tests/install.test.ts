@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -188,12 +188,48 @@ test("a lease in AGENT_DOCKER_STATE_DIR defers the update", () => {
   expect(realpathSync(l.current)).toBe(join(l.releases, revision(1)));
 });
 
-test.each(["{", "null"])("state that cannot be read (%s) defers the update", text => {
+test.each(["{", "null", "{}", '{"leases":{}}', '{"leases":""}', '{"leases":null}'])("state that cannot be read (%s) defers the update", text => {
   const home = installed("1.1.0", 1), l = layout(home), file = lease(join(home, ".local/state/agent-docker"), text);
   const p = installer(tree("1.2.0"), home, ["--revision", revision(2)]);
   expect(p.status).toBe(1);
   expect(p.stderr).toBe(`unreadable state in ${file}; installation deferred\n`);
   expect(realpathSync(l.current)).toBe(join(l.releases, revision(1)));
+});
+
+test("a registry that is a link to a directory is looked into", () => {
+  const home = installed("1.1.0", 1), l = layout(home), state = join(home, ".local/state/agent-docker"), file = lease(directory("moved"), undefined, "feature.json");
+  mkdirSync(state, { recursive: true });
+  symlinkSync(dirname(file), join(state, "0123456789abcdef0123"));
+  symlinkSync(join(state, "gone"), join(state, "fedcba9876543210fedc")); // what is not there is passed by
+  const p = installer(tree("1.2.0"), home, ["--revision", revision(2)]);
+  expect(p.stderr).toBe(`active lease in ${join(state, "0123456789abcdef0123/feature.json")}; installation deferred\n`);
+  expect(p.status).toBe(1);
+  expect(realpathSync(l.current)).toBe(join(l.releases, revision(1)));
+});
+
+// Root lists a directory whatever its mode is.
+test.each([
+  ["the state directory is a file", (state: string) => { writeFileSync(state, ""); return state; }],
+  ["a registry is a link that cannot be followed", (state: string) => { mkdirSync(state); symlinkSync("loop", join(state, "loop")); return join(state, "loop"); }],
+  ...(process.getuid!() === 0 ? [] : [
+    ["the state directory cannot be listed", (state: string) => { mkdirSync(state, { mode: 0o300 }); return state; }],
+    ["a registry cannot be listed", (state: string) => { mkdirSync(state); mkdirSync(join(state, "0123456789abcdef0123"), { mode: 0o300 }); return join(state, "0123456789abcdef0123"); }],
+  ] as const),
+])("state that is there but cannot be read (%s) defers the update", (_, create) => {
+  const home = installed("1.1.0", 1), l = layout(home), state = join(home, ".local/state/agent-docker");
+  mkdirSync(dirname(state), { recursive: true });
+  const unreadable = create(state);
+  try {
+    const p = installer(tree("1.2.0"), home, ["--revision", revision(2)]);
+    expect(p.stderr).toBe(`unreadable state in ${unreadable}; installation deferred\n`);
+    expect(p.status).toBe(1);
+    expect(realpathSync(l.current)).toBe(join(l.releases, revision(1)));
+  } finally { if (lstatSync(unreadable).isDirectory()) chmodSync(unreadable, 0o700); } // or the cleanup cannot remove it
+});
+
+test("state directories that are not there are passed by", () => {
+  const home = installed("1.1.0", 1);
+  expect(outcome(installer(tree("1.2.0"), home, ["--revision", revision(2)], { AGENT_DOCKER_STATE_DIR: join(home, "nowhere") }))).toBe(`updated ${revision(2)} (1.2.0)`);
 });
 
 test("the first installation does not look for leases", () => {

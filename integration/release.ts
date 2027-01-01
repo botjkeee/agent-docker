@@ -1,7 +1,7 @@
 // Lays out ~/.local/share/agent-docker/{releases/<revision>,current,install.json} and the launcher. A release is
 // published by one rename and chosen by one more, so a run killed at any point leaves a working agent-docker and the
 // next run completes it. Old releases stay: processes started before an update finish on their own files.
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -86,14 +86,22 @@ function publish(p: Paths, s: Source, bun: string, release: string): void {
 }
 
 // The state format may differ between versions, so the program is not replaced under an environment in use.
+// A registry is a directory in a state directory, a link to one too. Only what is not there is passed by.
 function refuseLeases(p: Paths): void {
-  for (const base of p.stateDirs.filter(dir => existsSync(dir))) {
-    const daemons = readdirSync(base, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => join(base, entry.name));
-    for (const file of [base, ...daemons].flatMap(dir => readdirSync(dir).filter(name => name.endsWith(".json")).map(name => join(dir, name)))) {
-      let leases: unknown[];
-      try { leases = JSON.parse(readFileSync(file, "utf8")).leases ?? []; } catch { throw new Refusal(`unreadable state in ${file}; installation deferred`); }
+  for (const base of p.stateDirs) {
+    const registries = children(base).filter(path => readable(path, () => statSync(path).isDirectory(), false));
+    for (const file of [base, ...registries].flatMap(children).filter(path => path.endsWith(".json"))) {
+      const leases = readable(file, () => JSON.parse(readFileSync(file, "utf8")).leases, undefined);
+      if (!Array.isArray(leases)) throw new Refusal(`unreadable state in ${file}; installation deferred`);
       if (leases.length) throw new Refusal(`active lease in ${file}; installation deferred`);
     }
+  }
+}
+function children(dir: string): string[] { return readable(dir, () => readdirSync(dir), []).map(name => join(dir, name)); }
+function readable<T>(path: string, read: () => T, missing: T): T {
+  try { return read(); } catch (error: any) {
+    if (error.code === "ENOENT") return missing;
+    throw new Refusal(`unreadable state in ${path}; installation deferred`);
   }
 }
 
