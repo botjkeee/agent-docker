@@ -1,0 +1,121 @@
+// Lays out ~/.local/share/agent-docker/{releases/<revision>,current,install.json} and the launcher. A release is
+// published by one rename and chosen by one more, so a run killed at any point leaves a working agent-docker and the
+// next run completes it. Old releases stay: processes started before an update finish on their own files.
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+
+export class Refusal extends Error {}
+
+export type Paths = { base: string; releases: string; current: string; record: string; lock: string; launcher: string; stateDirs: string[] };
+export function paths(home: string, env: Record<string, string | undefined>): Paths {
+  const base = join(home, ".local/share/agent-docker"), state = join(home, ".local/state/agent-docker");
+  const other = env.AGENT_DOCKER_STATE_DIR ? resolve(env.AGENT_DOCKER_STATE_DIR) : state;
+  return { base, releases: join(base, "releases"), current: join(base, "current"), record: join(base, "install.json"), lock: join(base, "install.lock"), launcher: join(home, ".local/bin/agent-docker"), stateDirs: other === state ? [state] : [state, other] };
+}
+
+export type Source = { dir: string; revision: string; version: string; kind: "clone" | "archive" | "release" };
+export function source(dir: string, revision: string | undefined): Source {
+  const kind = existsSync(join(dir, ".git")) ? "clone" : existsSync(join(dir, ".revision")) ? "release" : "archive";
+  if (kind === "clone" && run("git", ["-C", dir, "status", "--porcelain"]).length) throw new Refusal(`${dir} has uncommitted changes; a release is built from HEAD`);
+  const found = kind === "clone" ? run("git", ["-C", dir, "rev-parse", "HEAD"]).toString().trim() : kind === "release" ? readFileSync(join(dir, ".revision"), "utf8").trim() : revision;
+  if (!found) throw new Refusal("--revision is required outside a git clone and an installed release");
+  if (!/^[0-9a-f]{40}$/.test(found)) throw new Refusal(`unexpected revision ${found} of ${dir}`);
+  if (revision && revision !== found) throw new Refusal(`--revision ${revision} does not match ${found} of ${dir}`);
+  const version: unknown = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version;
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version)) throw new Refusal(`unexpected version ${version} of ${dir}`);
+  return { dir, revision: found, version, kind };
+}
+
+type Installed = { release: string; revision: string; version: string };
+// Changes nothing: refuses a launcher or a layout this installer did not make and says what is installed now.
+export function inspect(p: Paths, s: Source): Installed | undefined {
+  if (!["linux", "darwin"].includes(process.platform)) throw new Refusal("agent-docker requires Linux or macOS");
+  const launcher = lstatSync(p.launcher, { throwIfNoEntry: false });
+  if (launcher && !(launcher.isFile() && readFileSync(p.launcher, "utf8").includes(`${p.current}/src/cli.ts`))) throw new Refusal(`${p.launcher} is not managed by this installer; update agent-docker the way it was installed`);
+  if (!lstatSync(p.current, { throwIfNoEntry: false })) return;
+  // Only a link can lead from its place next to releases into it.
+  const release = real(p.current);
+  if (!release || dirname(release) !== real(p.releases)) throw new Refusal(`${p.current} is not a link into ${p.releases}; this installation is not managed by this installer`);
+  const version: string = JSON.parse(readFileSync(join(release, "package.json"), "utf8")).version, revision = readFileSync(join(release, ".revision"), "utf8").trim();
+  if (newer(version, s.version)) throw new Refusal(`a newer version ${version} is installed; ${s.version} is not installed over it`);
+  return { release, revision, version };
+}
+
+export type Outcome = { action: "installed" | "updated" | "unchanged"; revision: string; version: string; previous?: string };
+// The caller holds the installation lock.
+export function install(p: Paths, s: Source, bun: string): Outcome {
+  const before = inspect(p, s), release = join(p.releases, s.revision), changed = before?.revision !== s.revision;
+  if (`${bun}${p.current}`.includes("'")) throw new Refusal("a path with a single quote cannot be written into the launcher");
+  if (changed) {
+    publish(p, s, bun, release);
+    if (before) refuseLeases(p);
+    const next = `${p.current}.next`;
+    rmSync(next, { force: true }); // left by an interrupted run
+    symlinkSync(release, next);
+    renameSync(next, p.current);
+  }
+  if (launcherBroken(p.launcher)) {
+    mkdirSync(dirname(p.launcher), { recursive: true });
+    atomic(p.launcher, `#!/bin/sh\nexec '${bun}' '${p.current}/src/cli.ts' "$@"\n`, 0o755);
+  }
+  if (recordedRevision(p.record) !== s.revision) {
+    atomic(p.record, JSON.stringify({ revision: s.revision, version: s.version, release, ...(before && changed ? { previousRelease: before.release } : {}), installed: new Date().toISOString() }, null, 2) + "\n", 0o600);
+  }
+  return { action: !before ? "installed" : changed ? "updated" : "unchanged", revision: s.revision, version: s.version, ...(before && changed ? { previous: before.revision } : {}) };
+}
+
+// A directory under its final name is always a complete release: the tree is built next to it and renamed once it answers.
+function publish(p: Paths, s: Source, bun: string, release: string): void {
+  mkdirSync(p.releases, { recursive: true, mode: 0o700 });
+  for (const left of readdirSync(p.releases).filter(name => name.startsWith(".staging-"))) rmSync(join(p.releases, left), { recursive: true, force: true });
+  if (existsSync(release)) return;
+  const staging = join(p.releases, `.staging-${s.revision}-${process.pid}`);
+  mkdirSync(staging, { mode: 0o700 });
+  try {
+    if (s.kind === "clone") run("tar", ["-x", "-C", staging], run("git", ["-C", s.dir, "archive", "HEAD"]));
+    else cpSync(s.dir, staging, { recursive: true, filter: path => ![".git", "node_modules"].includes(basename(path)) });
+    writeFileSync(join(staging, ".revision"), s.revision + "\n");
+    const answer = run(bun, [join(staging, "src/cli.ts"), "--version"]).toString().trim(), expected = `agent-docker ${s.version} (${s.revision})`;
+    if (answer !== expected) throw new Error(`the new release answers "${answer}" instead of "${expected}"`);
+    renameSync(staging, release);
+  } finally { rmSync(staging, { recursive: true, force: true }); }
+}
+
+// The state format may differ between versions, so the program is not replaced under an environment in use.
+function refuseLeases(p: Paths): void {
+  for (const base of p.stateDirs.filter(dir => existsSync(dir))) {
+    const daemons = readdirSync(base, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => join(base, entry.name));
+    for (const file of [base, ...daemons].flatMap(dir => readdirSync(dir).filter(name => name.endsWith(".json")).map(name => join(dir, name)))) {
+      let leases: unknown[];
+      try { leases = JSON.parse(readFileSync(file, "utf8")).leases ?? []; } catch { throw new Refusal(`unreadable state in ${file}; installation deferred`); }
+      if (leases.length) throw new Refusal(`active lease in ${file}; installation deferred`);
+    }
+  }
+}
+
+// Missing, or written by this installer for a bun that is gone. A launcher of any other form stays as it is.
+function launcherBroken(path: string): boolean {
+  if (!existsSync(path)) return true;
+  const bun = /^exec '([^']+)' /m.exec(readFileSync(path, "utf8"))?.[1];
+  return bun !== undefined && !existsSync(bun);
+}
+function recordedRevision(path: string): unknown {
+  try { return JSON.parse(readFileSync(path, "utf8")).revision; } catch { return undefined; }
+}
+function newer(installed: string, offered: string): boolean {
+  const a = installed.split(".").map(Number), b = offered.split(".").map(Number), i = a.findIndex((n, at) => n !== b[at]);
+  return i >= 0 && a[i] > b[i];
+}
+function real(path: string): string | undefined { try { return realpathSync(path); } catch { return undefined; } }
+function atomic(path: string, text: string, mode: number): void {
+  const temporary = `${path}.tmp`;
+  writeFileSync(temporary, text);
+  chmodSync(temporary, mode); // a mode given on writing is cut by umask and skipped for a file an interrupted run left
+  renameSync(temporary, path);
+}
+function run(command: string, args: string[], input?: Buffer): Buffer {
+  const p = spawnSync(command, args, { input, timeout: 120_000, maxBuffer: Infinity });
+  if (p.error || p.status !== 0) throw new Error(`${command} ${args.join(" ")} failed: ${p.error?.message || p.stderr}`);
+  return p.stdout;
+}
