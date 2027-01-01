@@ -81,9 +81,10 @@ function dockerdVisible(): boolean {
   // A sandbox may keep /proc of the outer namespace, where this process has another PID.
   return readlinkSync("/proc/self") === String(process.pid) && processes().some(p => p.name === "dockerd");
 }
+function bootId(): string { return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(); }
 // Restarting a system container reuses PIDs but keeps boot_id, so the start of its init tells the runs apart.
 function boot(): string {
-  const id = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  const id = bootId();
   return initialPidNamespace() ? id : hash(`${id} ${processStat("1").start}`).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, "$1-$2-$3-$4-$5");
 }
 export function sessionIdentity(): NonNullable<Lease["session"]> {
@@ -98,7 +99,8 @@ export function alive(lease: Lease): boolean {
   if (lease.reason) return true;
   const session = lease.session!;
   if (process.platform === "darwin") return macos.sessionAlive(session);
-  if (boot() !== session.boot) return false;
+  // A sandbox on an ordinary host may ask about a session that the host recorded with the raw boot_id.
+  if (session.boot !== bootId() && session.boot !== boot()) return false;
   return sessionProcesses(session.id).some(p => p.state !== "Z" && p.state !== "X" && BigInt(p.start) >= BigInt(session.start));
 }
 export function sessionMembers(): number[] {

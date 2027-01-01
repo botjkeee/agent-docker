@@ -1,8 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 // bubblewrap creates real PID namespaces without root, like the sandboxes of coding agents do.
 const supported = process.platform === "linux" && spawnSync("bwrap", ["--dev-bind", "/", "/", "--unshare-pid", "true"]).status === 0;
@@ -17,6 +17,10 @@ import { sessionIdentity, alive } from ${JSON.stringify(resolve(import.meta.dir,
 const lease = session => ({ token: "", consumer: "", created: "", session });
 const session = sessionIdentity(), earlier = process.argv[2] && JSON.parse(process.argv[2]);
 console.log(JSON.stringify({ session, alive: alive(lease(session)), earlierAlive: earlier && alive(lease({ ...earlier, id: session.id, start: "1" })) }));
+`);
+writeFileSync(join(dir, "alive.ts"), `
+import { alive } from ${JSON.stringify(resolve(import.meta.dir, "../src/state.ts"))};
+console.log(alive({ token: "", consumer: "", created: "", session: JSON.parse(process.argv[2]) }));
 `);
 
 function probe(sandbox: string[], docker: boolean, ...args: string[]) {
@@ -51,4 +55,16 @@ sandboxed("a restarted system container does not take a reused session ID for th
   const after = probe(["--proc", "/proc"], true, JSON.stringify(JSON.parse(before.stdout).session));
   expect(after.status, after.stderr).toBe(0);
   expect(JSON.parse(after.stdout).earlierAlive).toBe(false);
+});
+
+sandboxed("a sandbox that sees /proc of an ordinary host reports the host's live consumer as alive", () => {
+  const consumer = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+  try {
+    const stat = readFileSync(`/proc/${consumer.pid}/stat`, "utf8").split(" ");
+    expect(Number(stat[5])).toBe(consumer.pid!);
+    const session = { id: consumer.pid, start: stat[21], boot: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() };
+    const p = spawnSync("bwrap", ["--dev-bind", "/", "/", "--unshare-pid", process.execPath, join(dir, "alive.ts"), JSON.stringify(session)], { encoding: "utf8", timeout: 30_000 });
+    expect(p.status, p.stderr).toBe(0);
+    expect(p.stdout.trim()).toBe("true");
+  } finally { consumer.kill(); }
 });
