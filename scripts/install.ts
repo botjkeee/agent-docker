@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Installs or updates agent-docker from the tree this file lies in: a git clone, an unpacked archive or an installed
 // release, then sets up the cleanup timers. One lock covers the whole run, and a second installer refuses at once.
-import { mkdirSync } from "node:fs";
+import { lstatSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -15,6 +15,8 @@ function main(): number {
   const home = homedir(), p = paths(home, process.env), s = source(resolve(import.meta.dir, ".."), revision);
   if (!locked) {
     inspect(p, s, process.execPath); // refuse before the first change, which is the lock file
+    // The lock command would create the file a dangling link leads to.
+    if (lstatSync(p.lock, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Refusal(`${p.lock} is a link; remove it and re-run`);
     mkdirSync(p.base, { recursive: true, mode: 0o700 });
     const lock = process.platform === "darwin" ? lockCommand(p.lock, 0) : ["flock", "--exclusive", "--nonblock", "--conflict-exit-code", "75", "--close", p.lock];
     const child = spawnSync(lock[0], [...lock.slice(1), process.execPath, import.meta.path, "_locked", ...args], { stdio: "inherit" });

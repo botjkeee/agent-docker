@@ -124,6 +124,19 @@ test.each(["it's", "two\nlines"])("a home with a single quote or a line break in
   expect(readdirSync(home)).toEqual([]);
 });
 
+test("install.lock that is a link is refused before the lock is taken, and what it leads to is not created", () => {
+  const home = directory("home"), l = layout(home), target = join(directory("elsewhere"), "lock");
+  mkdirSync(l.base, { recursive: true });
+  symlinkSync(target, l.lock);
+  const p = installer(tree("1.1.0"), home, ["--revision", revision(1)]);
+  expect(p.status).toBe(1);
+  expect(p.stderr).toBe(`${l.lock} is a link; remove it and re-run\n`);
+  expect(p.stdout).toBe("");
+  expect(existsSync(target)).toBe(false);
+  expect(readdirSync(l.base)).toEqual(["install.lock"]);
+  expect(existsSync(l.launcher)).toBe(false);
+});
+
 test("a missing lock command fails the installation before it starts", () => {
   const home = directory("home"), l = layout(home);
   const p = installer(tree("1.1.0"), home, ["--revision", revision(1)], { PATH: directory("empty") });
