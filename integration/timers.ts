@@ -49,6 +49,8 @@ function noSystemd(c: TimerContext): string | undefined {
 function noLaunchd(c: TimerContext): string | undefined {
   const missing = ["launchctl", "docker", "dscacheutil"].find(name => !program(c, name));
   if (missing) return `${missing} is not in PATH`;
+  // launchd knows a job by its label alone, whatever HOME is: under another HOME this run would unload the user's own
+  // job and load one from there.
   const account = call(c, ["dscacheutil", "-q", "user", "-a", "uid", String(c.uid)]).output.split("\n");
   const home = account.find(line => line.startsWith("dir: "))?.slice("dir: ".length);
   if (home === undefined) return "dscacheutil does not name the home directory of the user";

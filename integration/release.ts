@@ -71,6 +71,9 @@ function ours(p: Paths, launcher: string): boolean {
   const runs = launchLine(`${p.current}/src/cli.ts`);
   return launcher.split("\n").some(line => runs.test(line.trim()));
 }
+// The bun the launcher starts: process.execPath has its links resolved and may name a versioned directory an upgrade
+// removes, so the entry of PATH that leads to the same file is preferred. "bun --bun run" puts a temporary bun-node-*
+// directory with a link to bun first in PATH; that one does not last.
 export function launcherBun(path: string, running: string): string {
   const lasting = path.split(":").filter(dir => !basename(dir).startsWith("bun-node-")).join(":"), found = Bun.which("bun", { PATH: lasting });
   return found && real(found) === real(running) ? found : running;
