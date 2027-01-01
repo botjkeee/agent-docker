@@ -35,8 +35,10 @@ export function inspect(p: Paths, s: Source, bun: string): Installed | undefined
   if (!["linux", "darwin"].includes(process.platform)) throw new Refusal("agent-docker requires Linux or macOS");
   // sh would misread a quote, and the next run, which looks for the launcher's line, would not find one broken in two.
   if (/['\n]/.test(`${bun}${p.current}`)) throw new Refusal("a path with a single quote or a line break cannot be written into the launcher");
-  const launcher = lstatSync(p.launcher, { throwIfNoEntry: false }), runs = launchLine(`${p.current}/src/cli.ts`);
-  if (launcher && !(launcher.isFile() && readFileSync(p.launcher, "utf8").split("\n").some(line => runs.test(line.trim())))) throw new Refusal(`${p.launcher} is not managed by this installer; update agent-docker the way it was installed`);
+  const launcher = lstatSync(p.launcher, { throwIfNoEntry: false });
+  if (launcher && !(launcher.isFile() && ours(p, readFileSync(p.launcher, "utf8")))) throw new Refusal(`${p.launcher} is not managed by this installer; update agent-docker the way it was installed`);
+  // The launcher this run would write has to be one the next run takes for its own.
+  if (launcherStale(p.launcher, launcherOf(p, bun)) && !ours(p, launcherOf(p, bun))) throw new Refusal(`bun runs as ${bun}, and a launcher is taken for this installer's only while it starts a program named bun or bun.exe; run the installer with such a bun`);
   if (!lstatSync(p.current, { throwIfNoEntry: false })) return;
   // Only a link can lead from its place next to releases into it, and only to a release.
   const release = real(p.current);
@@ -64,6 +66,13 @@ function launchLine(cli: string): RegExp {
   const name = "bun(?:\\.exe)?", bun = `(?:'(?:[^']*/)?${name}'|"(?:[^"]*/)?${name}"|(?:[^\\s'"]*/)?${name})`;
   return new RegExp(`^exec\\s+${bun}\\s+['"]?${cli.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]?\\s+"\\$@"$`);
 }
+// Whether the text of a launcher has such a line.
+function ours(p: Paths, launcher: string): boolean {
+  const runs = launchLine(`${p.current}/src/cli.ts`);
+  return launcher.split("\n").some(line => runs.test(line.trim()));
+}
+// What this installer writes.
+function launcherOf(p: Paths, bun: string): string { return `#!/bin/sh\nexec '${bun}' '${p.current}/src/cli.ts' "$@"\n`; }
 
 export type Outcome = { action: "installed" | "updated" | "unchanged"; revision: string; version: string; previous?: string };
 // The caller holds the installation lock.
@@ -77,7 +86,7 @@ export function install(p: Paths, s: Source, bun: string): Outcome {
     symlinkSync(release, next);
     renameSync(next, p.current);
   }
-  const launcher = `#!/bin/sh\nexec '${bun}' '${p.current}/src/cli.ts' "$@"\n`;
+  const launcher = launcherOf(p, bun);
   if (launcherStale(p.launcher, launcher)) {
     mkdirSync(dirname(p.launcher), { recursive: true });
     atomic(p.launcher, launcher, 0o755);

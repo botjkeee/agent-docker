@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { command } from "./fake-macos.ts";
-import { install, paths, source } from "../integration/release.ts";
+import { inspect, install, paths, source } from "../integration/release.ts";
 
 // Every installer runs as a process of its own, in an empty HOME and with a PATH that holds only git, tar and the lock
 // command: the real systemctl, launchctl and docker are out of reach.
@@ -580,6 +580,33 @@ test("a clone installs its HEAD", () => {
   expect(answer(home)).toBe(`agent-docker 1.1.0 (${head})\n`);
   expect(readdirSync(join(l.releases, head)).sort()).toEqual([".revision", "integration", "package.json", "scripts", "src"]);
   expect(outcome(installer(dir, home, ["--revision", head]))).toBe(`unchanged ${head} (1.1.0)`);
+});
+
+// The next run knows a launcher of its own by the name of the program it starts.
+const refusedName = /and a launcher is taken for this installer's only while it starts a program named bun or bun\.exe; run the installer with such a bun$/;
+test.each(["/opt/bun-1.4.2", "/opt/tools/bunx", "/opt/bun.exe.old", "/opt/bun/node"])("a bun that runs under another name (%s) is refused before the first change: its launcher would not be known by the next run", bun => {
+  const home = directory("home"), p = paths(home, {}), s = source(tree("1.1.0"), revision(1));
+  expect(() => inspect(p, s, bun)).toThrow(refusedName);
+  expect(() => install(p, s, bun)).toThrow(`bun runs as ${bun}, `);
+  expect(readdirSync(home)).toEqual([]);
+});
+
+test("a launcher written for another bun is not rewritten for a bun that runs under another name", () => {
+  const home = directory("home"), l = layout(home), p = paths(home, {}), s = source(tree("1.1.0"), revision(1));
+  expect(installer(s.dir, home, ["--revision", revision(1)]).status).toBe(0);
+  const written = `#!/bin/sh\nexec '/gone/bun' '${l.current}/src/cli.ts' "$@"\n`;
+  writeFileSync(l.launcher, written);
+  expect(() => inspect(p, s, "/opt/bun-1.4.2")).toThrow(refusedName);
+  expect(readFileSync(l.launcher, "utf8")).toBe(written);
+});
+
+test.each(["bun", "bun.exe"])("a bun named %s and a launcher that stays as it is are no obstacle", name => {
+  const home = directory("home"), l = layout(home), p = paths(home, {}), s = source(tree("1.1.0"), revision(1));
+  expect(inspect(p, s, `/opt/${name}`)).toBeUndefined();
+  // A launcher of another form is known and never rewritten, so the name of this bun does not matter to it.
+  mkdirSync(dirname(l.launcher), { recursive: true });
+  writeFileSync(l.launcher, `#!/bin/sh\nexec bun ${l.current}/src/cli.ts "$@"\n`);
+  expect(inspect(p, s, "/opt/bun-1.4.2")).toBeUndefined();
 });
 
 test("a clone is archived at the revision it was read at, wherever HEAD has moved since", () => {

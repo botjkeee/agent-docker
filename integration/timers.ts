@@ -30,8 +30,13 @@ function noSystemd(c: TimerContext): string | undefined {
   if (!program(c, "systemctl")) return "systemctl is not in PATH";
   const manager = call(c, ["systemctl", "--user", "show-environment"]);
   if (manager.failed) return "systemctl --user does not answer";
+  const environment = manager.output.split("\n");
+  // The manager switches a timer on by its name and reads it from its own home: under another HOME, a temporary one
+  // for example, that would be a timer this run did not place.
+  const home = environment.find(line => line.startsWith("HOME="))?.slice("HOME=".length);
+  if (home !== undefined && real(home) !== real(c.home)) return "systemd of the user works in another home directory";
   // The units go to ~/.config/systemd/user, and a manager with its own XDG_CONFIG_HOME reads them from there instead.
-  if (manager.output.split("\n").some(line => line.startsWith("XDG_CONFIG_HOME=") && line !== `XDG_CONFIG_HOME=${c.home}/.config`)) return "systemd reads user units from another directory: XDG_CONFIG_HOME is set for it";
+  if (environment.some(line => line.startsWith("XDG_CONFIG_HOME=") && line !== `XDG_CONFIG_HOME=${c.home}/.config`)) return "systemd reads user units from another directory: XDG_CONFIG_HOME is set for it";
   if (!program(c, "docker")) return "docker is not in PATH";
   // The units reach Docker through its socket, which lets in root, the docker group and whoever else may write to it.
   // The socket of a Docker that is not running may be missing, so the group is enough without it.
@@ -41,6 +46,7 @@ function noSystemd(c: TimerContext): string | undefined {
   if (!groups || groups.failed || !groups.output.split(/\s+/).includes("docker")) return `the user may not write to ${socket} and is not in the docker group`;
 }
 function writable(path: string): boolean { try { accessSync(path, constants.W_OK); return true; } catch { return false; } }
+function real(path: string): string { try { return realpathSync(path); } catch { return path; } }
 
 function systemd(c: TimerContext): string[] {
   const to = join(c.home, ".config/systemd/user"), files = survey(c, "systemd", to), wanted = due(c, files.filter(file => file.name.endsWith(".timer")));
@@ -133,7 +139,10 @@ function place(c: TimerContext, kind: "systemd" | "launchd", to: string, files: 
     renameSync(temporary, file.path);
   }
 }
-function entries(directory: string): string[] { try { return readdirSync(directory); } catch { return []; } }
+// Only a directory that is not there holds nothing. One that cannot be read may hold an edit of the user's.
+function entries(directory: string): string[] {
+  try { return readdirSync(directory); } catch (error: any) { if (error.code === "ENOENT" || error.code === "ENOTDIR") return []; throw error; }
+}
 function sameFile(path: string, bytes: Buffer): boolean {
   try { return plain(path) && readFileSync(path).equals(bytes); } catch { return false; }
 }
@@ -150,5 +159,6 @@ function call(c: TimerContext, command: string[]): { failed: boolean; output: st
 }
 function failure(c: TimerContext, command: string[]): string[] {
   const result = call(c, command);
-  return result.failed ? [`"${command.join(" ")}" failed: ${result.output.replace(/\s+/g, " ")}`] : [];
+  // The caller reads the warnings line by line out of a bounded output: what a command said is kept short.
+  return result.failed ? [`"${command.join(" ")}" failed: ${result.output.replace(/\s+/g, " ").slice(0, 500)}`] : [];
 }

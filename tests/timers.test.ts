@@ -366,6 +366,21 @@ test.each([
   expect(h.calls()).toEqual([...always, `systemctl --user enable --now ${units[1]}`, `systemctl --user enable --now ${units[3]}`]);
 });
 
+test.skipIf(process.getuid!() === 0)("Linux: drop-ins that cannot be read may be an edit of the user's: nothing is placed or switched on, and the run says why", () => {
+  const h = host("linux"), dropIns = join(h.to, `${units[2]}.d`);
+  mkdirSync(dropIns, { recursive: true });
+  writeFileSync(join(dropIns, "override.conf"), "[Service]\nExecStart=\nExecStart=/bin/mine\n");
+  chmodSync(dropIns, 0o100);
+  try {
+    const warnings = applyTimers(h.c), [before, after] = skipped(h.c, "\n")[0].split("\n");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toStartWith(`${before}EACCES`);
+    expect(warnings[0]).toEndWith(after);
+    expect(readdirSync(h.to)).toEqual([`${units[2]}.d`]);
+    expect(h.calls()).toEqual(probes);
+  } finally { chmodSync(dropIns, 0o700); }
+});
+
 test("macOS: a directory under the name of drop-ins means nothing to launchd, and the job is set up", () => {
   const h = host("darwin");
   for (const job of jobs) dropIn(join(h.to, `${job}.plist`));
@@ -518,6 +533,32 @@ test.each([
   expect(h.calls()).toEqual(["systemctl --user show-environment"]);
 });
 
+test("Linux: timers are skipped when the user's systemd works in another home directory, where the same names are other timers", () => {
+  const h = host("linux", { systemctl: answering }), other = join(h.bin, "other-home");
+  mkdirSync(other);
+  writeFileSync(join(h.bin, "environment"), `LANG=C\nHOME=${other}\n`);
+  expect(applyTimers(h.c)).toEqual(skipped(h.c, "systemd of the user works in another home directory"));
+  expect(readdirSync(h.c.home)).toEqual([]);
+  expect(h.calls()).toEqual(["systemctl --user show-environment"]);
+});
+
+test.each([
+  ["a link to this one", (home: string, bin: string) => { symlinkSync(home, join(bin, "alias")); return join(bin, "alias"); }],
+  ["this one, whose name also begins the name of another", (home: string) => home],
+])("Linux: the home directory of the user's systemd that is %s is no obstacle", (_, spell) => {
+  const h = host("linux", { systemctl: answering });
+  mkdirSync(`${h.c.home}-old`);
+  writeFileSync(join(h.bin, "environment"), `OLD_HOME=${h.c.home}-old\nHOME=${spell(h.c.home, h.bin)}\n`);
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readdirSync(h.to).sort()).toEqual(units);
+});
+
+test("Linux: a home directory the user's systemd names but that is not there is another one", () => {
+  const h = host("linux", { systemctl: answering });
+  writeFileSync(join(h.bin, "environment"), `HOME=${h.c.home}/gone\n`);
+  expect(applyTimers(h.c)).toEqual(skipped(h.c, "systemd of the user works in another home directory"));
+});
+
 test("Linux: XDG_CONFIG_HOME of the user's systemd that is ~/.config is no obstacle, and neither is that name inside other lines", () => {
   const h = host("linux", { systemctl: answering });
   writeFileSync(join(h.bin, "environment"), `MY_XDG_CONFIG_HOME=/elsewhere\nNOTE=$'see XDG_CONFIG_HOME=/elsewhere'\nXDG_CONFIG_HOME=${h.c.home}/.config\n`);
@@ -530,6 +571,15 @@ test("Linux: the socket of Docker is looked for at /var/run/docker.sock", () => 
   let open = true;
   try { accessSync("/var/run/docker.sock", constants.W_OK); } catch { open = false; }
   expect(applyTimers(c)).toEqual(open ? [] : skipped(c, "the user may not write to /var/run/docker.sock and is not in the docker group"));
+});
+
+test("Linux: what a failing command said is cut to its first 500 signs, so that the warning stays a line the caller can read", () => {
+  const h = host("linux", { systemctl: '[ "$2" != enable ] || { i=0; while [ $i -lt 700 ]; do printf "word %s\n" $i >&2; i=$((i+1)); done; exit 1; }' });
+  const said = Array.from({ length: 700 }, (_, i) => `word ${i}`).join(" ").slice(0, 500);
+  expect(applyTimers(h.c)).toEqual([
+    `"systemctl --user enable --now agent-docker-cache-gc.timer" failed: ${said}`,
+    `"systemctl --user enable --now agent-docker-gc.timer" failed: ${said}`,
+  ]);
 });
 
 test("Linux: a failing systemctl is a warning with the command and what it said", () => {
