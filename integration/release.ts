@@ -65,18 +65,21 @@ export function install(p: Paths, s: Source, bun: string): Outcome {
   return { action: !before ? "installed" : changed ? "updated" : "unchanged", revision: s.revision, version: s.version, ...(before && changed ? { previous: before.revision } : {}) };
 }
 
-// A directory under its final name is always a complete release: the tree is built next to it and renamed once it answers.
+// The tree is built next to its final name and renamed once it answers. What already lies under that name is never
+// repaired or removed: it is taken only if it is a directory that answers as this release.
 function publish(p: Paths, s: Source, bun: string, release: string): void {
+  const expected = `agent-docker ${s.version} (${s.revision})`, present = lstatSync(release, { throwIfNoEntry: false });
+  if (present && !(present.isDirectory() && said(bun, [join(release, "src/cli.ts"), "--version"]) === expected)) throw new Refusal(`${release} is not a complete release of ${s.revision}; remove it and re-run`);
   mkdirSync(p.releases, { recursive: true, mode: 0o700 });
   for (const left of readdirSync(p.releases).filter(name => name.startsWith(".staging-"))) rmSync(join(p.releases, left), { recursive: true, force: true });
-  if (existsSync(release)) return;
+  if (present) return;
   const staging = join(p.releases, `.staging-${s.revision}-${process.pid}`);
   mkdirSync(staging, { mode: 0o700 });
   try {
-    if (s.kind === "clone") run("tar", ["-x", "-C", staging], run("git", ["-C", s.dir, "archive", "HEAD"]));
+    if (s.kind === "clone") run("tar", ["-x", "-C", staging], run("git", ["-C", s.dir, "archive", s.revision]));
     else cpSync(s.dir, staging, { recursive: true, filter: path => ![".git", "node_modules"].includes(basename(path)) });
     writeFileSync(join(staging, ".revision"), s.revision + "\n");
-    const answer = run(bun, [join(staging, "src/cli.ts"), "--version"]).toString().trim(), expected = `agent-docker ${s.version} (${s.revision})`;
+    const answer = run(bun, [join(staging, "src/cli.ts"), "--version"]).toString().trim();
     if (answer !== expected) throw new Error(`the new release answers "${answer}" instead of "${expected}"`);
     renameSync(staging, release);
   } finally { rmSync(staging, { recursive: true, force: true }); }
@@ -113,6 +116,10 @@ function atomic(path: string, text: string, mode: number): void {
   writeFileSync(temporary, text);
   chmodSync(temporary, mode); // a mode given on writing is cut by umask and skipped for a file an interrupted run left
   renameSync(temporary, path);
+}
+// What the command prints, or why it printed nothing.
+function said(command: string, args: string[]): string {
+  try { return run(command, args).toString().trim(); } catch (error: any) { return error.message; }
 }
 function run(command: string, args: string[], input?: Buffer): Buffer {
   const p = spawnSync(command, args, { input, timeout: 120_000, maxBuffer: Infinity });

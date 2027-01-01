@@ -270,6 +270,32 @@ test.each([
   expect(existsSync(l.current) || existsSync(l.launcher)).toBe(false);
 });
 
+test.each([
+  ["an empty directory", (release: string) => mkdirSync(release, { recursive: true })],
+  ["a link to a complete release", (release: string, complete: string) => { mkdirSync(dirname(release), { recursive: true }); symlinkSync(complete, release); }],
+  ["a dangling link", (release: string) => { mkdirSync(dirname(release), { recursive: true }); symlinkSync(release + ".gone", release); }],
+  ["a release that answers with another revision", (release: string, complete: string) => { cpSync(complete, release, { recursive: true }); writeFileSync(join(release, ".revision"), revision(3) + "\n"); }],
+  ["a release that answers with another version", (release: string, complete: string) => { cpSync(complete, release, { recursive: true }); writeFileSync(join(release, "package.json"), JSON.stringify({ version: "1.2.1" })); }],
+])("a release directory that is %s is refused and never repaired", (_, create) => {
+  const home = installed("1.1.0", 1), l = layout(home), r = revision(2), release = join(l.releases, r);
+  create(release, join(layout(installed("1.2.0", 2)).releases, r));
+  const before = [lstatSync(release).ino, existsSync(release) && readdirSync(release).sort(), readFileSync(l.record, "utf8")];
+  const p = installer(tree("1.2.0"), home, ["--revision", r]);
+  expect(p.stderr).toBe(`${release} is not a complete release of ${r}; remove it and re-run\n`);
+  expect(p.status).toBe(1);
+  expect([lstatSync(release).ino, existsSync(release) && readdirSync(release).sort(), readFileSync(l.record, "utf8")]).toEqual(before);
+  expect(realpathSync(l.current)).toBe(join(l.releases, revision(1)));
+  expect(answer(home)).toBe(`agent-docker 1.1.0 (${revision(1)})\n`);
+});
+
+test("a release directory that is there and complete is taken as it is", () => {
+  const home = installed("1.1.0", 1), l = layout(home), r = revision(2), release = join(l.releases, r);
+  cpSync(join(layout(installed("1.2.0", 2)).releases, r), release, { recursive: true });
+  writeFileSync(join(release, "mark"), "");
+  expect(outcome(installer(tree("1.2.0"), home, ["--revision", r]))).toBe(`updated ${r} (1.2.0)`);
+  expect(existsSync(join(release, "mark"))).toBe(true);
+});
+
 // The installer cannot be killed at a chosen step, so the states such a kill leaves are made by hand.
 test.each([
   ["publishing the release", ["current", "install.json"], true, "installed"],
@@ -346,6 +372,13 @@ test("a clone installs its HEAD", () => {
   expect(answer(home)).toBe(`agent-docker 1.1.0 (${head})\n`);
   expect(readdirSync(join(l.releases, head)).sort()).toEqual([".revision", "integration", "package.json", "scripts", "src"]);
   expect(outcome(installer(dir, home, ["--revision", head]))).toBe(`unchanged ${head} (1.1.0)`);
+});
+
+test("a clone is archived at the revision it was read at, wherever HEAD has moved since", () => {
+  const home = directory("home"), p = paths(home, {}), { dir, head } = clone(), read = source(dir, undefined);
+  writeFileSync(join(dir, "src/later.ts"), ""); git(dir, "add", "--all"); git(dir, "commit", "--quiet", "--message", "later");
+  expect(install(p, read, process.execPath)).toMatchObject({ action: "installed", revision: head });
+  expect(readdirSync(join(p.releases, head, "src")).sort()).toEqual(readdirSync(join(repo, "src")).sort());
 });
 
 test("a clone refuses a revision other than its HEAD", () => {
