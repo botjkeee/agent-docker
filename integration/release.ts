@@ -36,12 +36,22 @@ export function inspect(p: Paths, s: Source, bun: string): Installed | undefined
   const launcher = lstatSync(p.launcher, { throwIfNoEntry: false }), runs = launchLine(`${p.current}/src/cli.ts`);
   if (launcher && !(launcher.isFile() && readFileSync(p.launcher, "utf8").split("\n").some(line => runs.test(line.trim())))) throw new Refusal(`${p.launcher} is not managed by this installer; update agent-docker the way it was installed`);
   if (!lstatSync(p.current, { throwIfNoEntry: false })) return;
-  // Only a link can lead from its place next to releases into it.
+  // Only a link can lead from its place next to releases into it, and only to a release.
   const release = real(p.current);
-  if (!release || dirname(release) !== real(p.releases)) throw new Refusal(`${p.current} is not a link into ${p.releases}; this installation is not managed by this installer`);
-  const version: string = JSON.parse(readFileSync(join(release, "package.json"), "utf8")).version, revision = readFileSync(join(release, ".revision"), "utf8").trim();
+  if (!release || release !== releaseDir(p, basename(release))) throw new Refusal(`${p.current} is not a link into ${p.releases}; this installation is not managed by this installer`);
+  const version: string = JSON.parse(readFileSync(join(release, "package.json"), "utf8")).version;
   if (newer(version, s.version)) throw new Refusal(`a newer version ${version} is installed; ${s.version} is not installed over it`);
-  return { release, revision, version };
+  return { release, revision: basename(release), version };
+}
+// What a release is, for the link and for a directory found under the name of a new release alike: a directory right
+// inside releases, named by the revision its .revision holds, whose src/cli.ts is reached through no link. Releases made
+// before --version existed are releases too. Returns the real path.
+function releaseDir(p: Paths, name: string): string | undefined {
+  const dir = join(real(p.releases) ?? p.releases, name), cli = join(dir, "src/cli.ts");
+  return /^[0-9a-f]{40}$/.test(name) && real(cli) === cli && heldRevision(dir) === name ? dir : undefined;
+}
+function heldRevision(dir: string): string | undefined {
+  try { return readFileSync(join(dir, ".revision"), "utf8").trim(); } catch { return undefined; }
 }
 // The line a launcher starts the program with: exec <bun> <cli.ts> "$@", quoted or not. The path in a comment or as
 // the beginning of a longer name does not make a launcher ours.
@@ -75,10 +85,11 @@ export function install(p: Paths, s: Source, bun: string): Outcome {
 }
 
 // The tree is built next to its final name and renamed once it answers. What already lies under that name is never
-// repaired or removed: it is taken only if it is a directory that answers as this release.
+// repaired or removed: it is taken only if it is a release and answers as this one, and nothing of it is run before
+// it is known to be a release.
 function publish(p: Paths, s: Source, bun: string, release: string): void {
   const expected = answerOf(s), present = lstatSync(release, { throwIfNoEntry: false });
-  if (present && !(present.isDirectory() && said(bun, [join(release, "src/cli.ts"), "--version"]) === expected)) throw new Refusal(`${release} is not a complete release of ${s.revision}; remove it and re-run`);
+  if (present && !(releaseDir(p, s.revision) && said(bun, [join(release, "src/cli.ts"), "--version"]) === expected)) throw new Refusal(`${release} is not a complete release of ${s.revision}; remove it and re-run`);
   mkdirSync(p.releases, { recursive: true, mode: 0o700 });
   // Only what an interrupted run of this installer left: nothing else in releases is ever removed.
   for (const left of readdirSync(p.releases).filter(name => /^\.staging-[0-9a-f]{40}-\d+$/.test(name))) rmSync(join(p.releases, left), { recursive: true, force: true });

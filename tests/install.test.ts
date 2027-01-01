@@ -42,6 +42,14 @@ function installed(version: string, digit: number): string {
   if (p.status !== 0) throw new Error(p.stderr);
   return home;
 }
+// The least a release directory holds; its cli.ts answers --version as a release of that version and revision does.
+function bare(dir: string, recorded: string, version: string, cli = `console.log("agent-docker ${version} (${recorded})");\n`): string {
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, ".revision"), recorded + "\n");
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ version }));
+  writeFileSync(join(dir, "src/cli.ts"), cli);
+  return dir;
+}
 function lease(stateDir: string, text = '{"leases":[{"token":"held"}]}', name = "0123456789abcdef0123/feature.json"): string {
   const file = join(stateDir, name);
   mkdirSync(dirname(file), { recursive: true });
@@ -267,6 +275,25 @@ test.each([
   ["a link out of releases", (l: ReturnType<typeof layout>) => symlinkSync(tree("1.0.0"), l.current)],
   ["a link below a release", (l: ReturnType<typeof layout>) => { mkdirSync(join(l.releases, "x/y"), { recursive: true }); symlinkSync(join(l.releases, "x/y"), l.current); }],
   ["a dangling link", (l: ReturnType<typeof layout>) => symlinkSync(join(l.releases, revision(9)), l.current)],
+  ["a link to a release under a name of the user's", (l: ReturnType<typeof layout>) => symlinkSync(bare(join(l.releases, "mine"), revision(9), "1.0.0"), l.current)],
+  ["a link to a directory named by what its .revision holds, which is no revision", (l: ReturnType<typeof layout>) => symlinkSync(bare(join(l.releases, "g".repeat(40)), "g".repeat(40), "1.0.0"), l.current)],
+  ["a link to a directory named by a revision and a letter before it", (l: ReturnType<typeof layout>) => symlinkSync(bare(join(l.releases, "a" + revision(9)), "a" + revision(9), "1.0.0"), l.current)],
+  ["a link to a directory named by a revision and a letter after it", (l: ReturnType<typeof layout>) => symlinkSync(bare(join(l.releases, revision(9) + "a"), revision(9) + "a", "1.0.0"), l.current)],
+  ["a link into a staging directory", (l: ReturnType<typeof layout>) => symlinkSync(bare(join(l.releases, `.staging-${revision(9)}-1`), revision(9), "1.0.0"), l.current)],
+  ["a link to a release named by another revision than its .revision holds", (l: ReturnType<typeof layout>) => symlinkSync(bare(join(l.releases, revision(9)), revision(8), "1.0.0"), l.current)],
+  ["a link to a release without .revision", (l: ReturnType<typeof layout>) => { symlinkSync(bare(join(l.releases, revision(9)), revision(9), "1.0.0"), l.current); rmSync(join(l.releases, revision(9), ".revision")); }],
+  ["a link to a release that reaches src through a link", (l: ReturnType<typeof layout>) => {
+    const release = bare(join(l.releases, revision(9)), revision(9), "1.0.0");
+    rmSync(join(release, "src"), { recursive: true });
+    symlinkSync(join(bare(directory("copy"), revision(9), "1.0.0"), "src"), join(release, "src"));
+    symlinkSync(release, l.current);
+  }],
+  ["a link to a release that reaches cli.ts through a link", (l: ReturnType<typeof layout>) => {
+    const release = bare(join(l.releases, revision(9)), revision(9), "1.0.0");
+    rmSync(join(release, "src/cli.ts"));
+    symlinkSync(join(bare(directory("copy"), revision(9), "1.0.0"), "src/cli.ts"), join(release, "src/cli.ts"));
+    symlinkSync(release, l.current);
+  }],
 ])("current that is %s is refused without changes", (_, create) => {
   const home = directory("home"), l = layout(home);
   mkdirSync(l.base, { recursive: true });
@@ -277,6 +304,31 @@ test.each([
   expect(p.stderr).toContain(`${l.current} is not a link into ${l.releases}`);
   expect(readdirSync(l.base, { recursive: true })).toEqual(before);
   expect(existsSync(l.launcher)).toBe(false);
+});
+
+test("an installation of five old releases that know no --version is updated, and they stay", () => {
+  const home = directory("home"), l = layout(home), old = [3, 4, 5, 6, 7].map(revision);
+  for (const r of old) bare(join(l.releases, r), r, "1.0.0", 'console.error("unknown command --version"); process.exit(2);\n');
+  symlinkSync(join(l.releases, old[2]), l.current);
+  mkdirSync(dirname(l.launcher), { recursive: true });
+  writeFileSync(l.launcher, `#!/bin/sh\nexec '${process.execPath}' '${l.current}/src/cli.ts' "$@"\n`, { mode: 0o755 });
+  const p = installer(tree("1.1.0"), home, ["--revision", revision(1)]);
+  expect(p.stderr).toBe("");
+  expect(outcome(p)).toBe(`updated ${revision(1)} (1.1.0)`);
+  expect(readdirSync(l.releases).sort()).toEqual([revision(1), ...old]);
+  expect(answer(home)).toBe(`agent-docker 1.1.0 (${revision(1)})\n`);
+  expect(JSON.parse(readFileSync(l.record, "utf8")).previousRelease).toBe(join(l.releases, old[2]));
+});
+
+test("a home reached through a link is installed into and updated", () => {
+  const home = join(directory("links"), "home"), l = layout(home);
+  symlinkSync(directory("home"), home);
+  expect(outcome(installer(tree("1.1.0"), home, ["--revision", revision(1)]))).toBe(`installed ${revision(1)} (1.1.0)`);
+  expect(outcome(installer(tree("1.1.0"), home, ["--revision", revision(1)]))).toBe(`unchanged ${revision(1)} (1.1.0)`);
+  cpSync(join(l.releases, revision(1)), join(l.releases, revision(2)), { recursive: true }); // a complete release that is already there
+  writeFileSync(join(l.releases, revision(2), ".revision"), revision(2) + "\n");
+  expect(outcome(installer(tree("1.1.0"), home, ["--revision", revision(2)]))).toBe(`updated ${revision(2)} (1.1.0)`);
+  expect(answer(home)).toBe(`agent-docker 1.1.0 (${revision(2)})\n`);
 });
 
 test("what an interrupted build left behind is removed, never taken for a release", () => {
@@ -336,12 +388,25 @@ test.each([
   expect(existsSync(l.current) || existsSync(l.launcher)).toBe(false);
 });
 
+// A program that answers as release 1.2.0 of revision 2 does and leaves a mark that it was run.
+const executed = `require("node:fs").writeFileSync(process.env.HOME + "/executed", ""); console.log("agent-docker 1.2.0 (${revision(2)})");\n`;
 test.each([
   ["an empty directory", (release: string) => mkdirSync(release, { recursive: true })],
   ["a link to a complete release", (release: string, complete: string) => { mkdirSync(dirname(release), { recursive: true }); symlinkSync(complete, release); }],
   ["a dangling link", (release: string) => { mkdirSync(dirname(release), { recursive: true }); symlinkSync(release + ".gone", release); }],
   ["a release that answers with another revision", (release: string, complete: string) => { cpSync(complete, release, { recursive: true }); writeFileSync(join(release, ".revision"), revision(3) + "\n"); }],
   ["a release that answers with another version", (release: string, complete: string) => { cpSync(complete, release, { recursive: true }); writeFileSync(join(release, "package.json"), JSON.stringify({ version: "1.2.1" })); }],
+  ["a directory that reaches src through a link to a complete copy", (release: string) => {
+    const copy = bare(directory("copy"), revision(2), "1.2.0", executed);
+    rmSync(join(bare(release, revision(2), "1.2.0"), "src"), { recursive: true });
+    symlinkSync(join(copy, "src"), join(release, "src"));
+  }],
+  ["a directory that reaches cli.ts through a link to a complete copy", (release: string) => {
+    const copy = bare(directory("copy"), revision(2), "1.2.0", executed);
+    rmSync(join(bare(release, revision(2), "1.2.0"), "src/cli.ts"));
+    symlinkSync(join(copy, "src/cli.ts"), join(release, "src/cli.ts"));
+  }],
+  ["a directory without .revision whose program answers as the release", (release: string) => rmSync(join(bare(release, revision(2), "1.2.0", executed), ".revision"))],
 ])("a release directory that is %s is refused and never repaired", (_, create) => {
   const home = installed("1.1.0", 1), l = layout(home), r = revision(2), release = join(l.releases, r);
   create(release, join(layout(installed("1.2.0", 2)).releases, r));
@@ -349,6 +414,7 @@ test.each([
   const p = installer(tree("1.2.0"), home, ["--revision", r]);
   expect(p.stderr).toBe(`${release} is not a complete release of ${r}; remove it and re-run\n`);
   expect(p.status).toBe(1);
+  expect(existsSync(join(home, "executed"))).toBe(false); // refused before anything from it is run
   expect([lstatSync(release).ino, existsSync(release) && readdirSync(release).sort(), readFileSync(l.record, "utf8")]).toEqual(before);
   expect(realpathSync(l.current)).toBe(join(l.releases, revision(1)));
   expect(answer(home)).toBe(`agent-docker 1.1.0 (${revision(1)})\n`);
