@@ -324,7 +324,7 @@ test.each([
   const before = readdirSync(l.base, { recursive: true });
   const p = installer(tree("1.1.0"), home, ["--revision", revision(1)]);
   expect(p.status).toBe(1);
-  expect(p.stderr).toContain(`${l.current} is not a link into ${l.releases}`);
+  expect(p.stderr).toContain(`${l.current} does not lead to a release in ${l.releases}; this installation is not managed by this installer`);
   expect(readdirSync(l.base, { recursive: true })).toEqual(before);
   expect(existsSync(l.launcher)).toBe(false);
 });

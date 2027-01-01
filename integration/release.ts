@@ -39,7 +39,7 @@ export function inspect(p: Paths, s: Source, bun: string): Installed | undefined
   if (!lstatSync(p.current, { throwIfNoEntry: false })) return;
   // Only a link can lead from its place next to releases into it, and only to a release.
   const release = real(p.current);
-  if (!release || release !== releaseDir(p, basename(release))) throw new Refusal(`${p.current} is not a link into ${p.releases}; this installation is not managed by this installer`);
+  if (!release || release !== releaseDir(p, basename(release))) throw new Refusal(`${p.current} does not lead to a release in ${p.releases}; this installation is not managed by this installer`);
   const version: string = JSON.parse(readFileSync(join(release, "package.json"), "utf8")).version;
   if (newer(version, s.version)) throw new Refusal(`a newer version ${version} is installed; ${s.version} is not installed over it`);
   return { release, revision: basename(release), version };
