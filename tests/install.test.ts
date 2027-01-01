@@ -3,6 +3,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, re
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { command } from "./fake-macos.ts";
 import { install, paths, source } from "../integration/release.ts";
 
 // Every installer runs as a process of its own, in an empty HOME and with a PATH that holds only git, tar and the lock
@@ -423,4 +424,24 @@ test("a process started before an update finishes on its own release", async () 
     expect(await old.exited).toBe(0);
     expect(await new Response(old.stdout).text()).toBe("v1\n");
   } finally { old.kill("SIGKILL"); }
+});
+
+test("what the timers report is printed as warning lines and does not fail the installation", () => {
+  const home = directory("home"), p = installer(tree("1.1.0"), home, ["--revision", revision(1)]);
+  expect(p.stdout).toBe(`installed ${revision(1)} (1.1.0)\nwarning: cleanup timers were not set up (${lockf ? "launchctl" : "systemctl"} is not in PATH); run "agent-docker gc --apply" by hand, and "bun ${home}/.local/share/agent-docker/current/scripts/install.ts" to set them up later\n`);
+  expect(p.stderr).toBe("");
+  expect(p.status).toBe(0);
+});
+
+test("the timers are set up by the first run and brought back by the installer of the installed release", () => {
+  const home = directory("home"), l = layout(home), imitations = directory("imitations"), journal = join(imitations, "journal");
+  for (const name of ["systemctl", "launchctl", "docker", "id", "sg"]) command(imitations, name, `echo "${name} $*" >> '${journal}'\n${name === "id" ? "echo docker" : ""}`);
+  const env = { PATH: `${imitations}:${bin}`, AGENT_DOCKER_SG: join(imitations, "sg") };
+  const to = join(home, lockf ? "Library/LaunchAgents" : ".config/systemd/user"), files = readdirSync(join(repo, "integration", lockf ? "launchd" : "systemd")).sort();
+  expect(installer(tree("1.1.0"), home, ["--revision", revision(1)], env).stdout).toBe(`installed ${revision(1)} (1.1.0)\n`);
+  expect(readdirSync(to).sort()).toEqual(files);
+  expect(readFileSync(journal, "utf8")).toContain(lockf ? `launchctl bootstrap gui/${process.getuid!()} ${join(to, files[0])}` : "systemctl --user enable --now agent-docker-gc.timer");
+  rmSync(join(to, files[0]));
+  expect(installer(l.current, home, [], env).stdout).toBe(`unchanged ${revision(1)} (1.1.0)\n`);
+  expect(readdirSync(to).sort()).toEqual(files);
 });
