@@ -54,10 +54,12 @@ function releaseDir(p: Paths, name: string): string | undefined {
 function heldRevision(dir: string): string | undefined {
   try { return readFileSync(join(dir, ".revision"), "utf8").trim(); } catch { return undefined; }
 }
-// The line a launcher starts the program with: exec <bun> <cli.ts> "$@", quoted or not. The path in a comment or as
-// the beginning of a longer name does not make a launcher ours.
+// The line a launcher starts the program with: exec <bun> <cli.ts> "$@", quoted or not, where <bun> is bun itself or
+// a path to a file of that name. The path in a comment or as the beginning of a longer name does not make a launcher
+// ours, and neither does a launcher that hands the program to something else.
 function launchLine(cli: string): RegExp {
-  return new RegExp(`^exec\\s+(?:'[^']+'|"[^"]+"|\\S+)\\s+['"]?${cli.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]?\\s+"\\$@"$`);
+  const bun = `(?:'(?:[^']*/)?bun'|"(?:[^"]*/)?bun"|(?:[^\\s'"]*/)?bun)`;
+  return new RegExp(`^exec\\s+${bun}\\s+['"]?${cli.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]?\\s+"\\$@"$`);
 }
 
 export type Outcome = { action: "installed" | "updated" | "unchanged"; revision: string; version: string; previous?: string };
