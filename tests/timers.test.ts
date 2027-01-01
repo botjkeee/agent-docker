@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { applyTimers, type TimerContext } from "../integration/timers.ts";
@@ -16,9 +16,9 @@ function host(platform: "linux" | "darwin", scripts: Record<string, string | und
   const dir = join(root, String(count++)), home = join(dir, "home"), bin = join(dir, "bin"), journal = join(dir, "journal"), releases = join(dir, "releases");
   // A directory in releases that is no release must not get in the way.
   for (const path of [home, bin, join(releases, ".staging-left")]) mkdirSync(path, { recursive: true });
-  const imitations: Record<string, string | undefined> = { systemctl: "", launchctl: '[ "$1" != print ]', docker: "", id: "echo adm docker", sg: "", ...scripts };
+  const imitations: Record<string, string | undefined> = { systemctl: "", launchctl: '[ "$1" != print ]', docker: "", id: "echo adm docker", ...scripts };
   for (const [name, script] of Object.entries(imitations)) if (script !== undefined) command(bin, name, `echo "${name} $*" >> '${journal}'\n${script}`);
-  const c: TimerContext = { home, release: release(releases, "new"), releases, pending: join(dir, "timers.pending"), platform, env: { PATH: bin, AGENT_DOCKER_SG: join(bin, "sg") }, uid: 501 };
+  const c: TimerContext = { home, release: release(releases, "new"), releases, pending: join(dir, "timers.pending"), platform, env: { PATH: bin, AGENT_DOCKER_SOCKET: join(dir, "docker.sock") }, uid: 501 };
   // Every call since the previous reading.
   function calls(): string[] {
     const lines = existsSync(journal) ? readFileSync(journal, "utf8").trim().split("\n") : [];
@@ -462,15 +462,46 @@ test.each([
   ["systemctl is not in PATH", { systemctl: undefined }, []],
   ["systemctl --user does not answer", { systemctl: "exit 1" }, ["systemctl --user show-environment"]],
   ["docker is not in PATH", { docker: undefined }, ["systemctl --user show-environment"]],
-  ["sg is missing", { sg: undefined }, ["systemctl --user show-environment"]],
-  ["the user is not in the docker group", { id: "echo adm dockerx xdocker" }, probes],
-  ["the user is not in the docker group", { id: "echo docker; exit 1" }, probes],
-  ["the user is not in the docker group", { id: undefined }, ["systemctl --user show-environment"]],
 ])("Linux: timers are skipped when %s", (reason, scripts, calls) => {
   const h = host("linux", scripts);
-  expect(applyTimers(h.c)).toEqual(skipped(h.c, reason === "sg is missing" ? `${h.c.env.AGENT_DOCKER_SG} is missing` : reason));
+  expect(applyTimers(h.c)).toEqual(skipped(h.c, reason));
   expect(readdirSync(h.c.home)).toEqual([]);
   expect(h.calls()).toEqual(calls);
+});
+
+// The socket of the host of a test is a file next to its home, missing until the test makes it.
+function noWay(c: TimerContext): string[] { return skipped(c, `the user may not write to ${c.env.AGENT_DOCKER_SOCKET} and is not in the docker group`); }
+test.each([
+  ["id names other groups", { id: "echo adm dockerx xdocker" }, probes],
+  ["id fails", { id: "echo docker; exit 1" }, probes],
+  ["id is not in PATH", { id: undefined }, ["systemctl --user show-environment"]],
+])("Linux: timers are skipped when Docker has no socket and %s", (_, scripts, calls) => {
+  const h = host("linux", scripts);
+  expect(applyTimers(h.c)).toEqual(noWay(h.c));
+  expect(readdirSync(h.c.home)).toEqual([]);
+  expect(h.calls()).toEqual(calls);
+});
+
+test("Linux: a user who may write to the socket of Docker needs no docker group, and nobody needs sg", () => {
+  const h = host("linux", { id: "echo adm" });
+  writeFileSync(h.c.env.AGENT_DOCKER_SOCKET!, "");
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readdirSync(h.to).sort()).toEqual(units);
+  expect(h.calls()).toEqual(["systemctl --user show-environment", "systemctl --user daemon-reload", "systemctl --user enable --now agent-docker-cache-gc.timer", "systemctl --user enable --now agent-docker-gc.timer"]);
+});
+
+test.skipIf(process.getuid!() === 0)("Linux: a socket of Docker that is there but may not be written is no way in", () => {
+  const h = host("linux", { id: "echo adm" });
+  writeFileSync(h.c.env.AGENT_DOCKER_SOCKET!, "", { mode: 0o444 });
+  expect(applyTimers(h.c)).toEqual(noWay(h.c));
+  expect(readdirSync(h.c.home)).toEqual([]);
+});
+
+test("Linux: root is let in by the socket of Docker whenever it appears, so the timers are set up without it and without the group", () => {
+  const h = host("linux", { id: "echo root" }), c = { ...h.c, uid: 0 };
+  expect(applyTimers(c)).toEqual([]);
+  expect(readdirSync(h.to).sort()).toEqual(units);
+  expect(h.calls()).not.toContain("id -nG");
 });
 
 // systemctl of a manager whose environment is the file "environment" next to it, a variable in a line as the real one prints it.
@@ -494,9 +525,11 @@ test("Linux: XDG_CONFIG_HOME of the user's systemd that is ~/.config is no obsta
   expect(readdirSync(h.to).sort()).toEqual(units);
 });
 
-test("Linux: sg is looked for at /usr/bin/sg", () => {
-  const h = host("linux"), c = { ...h.c, env: { PATH: h.c.env.PATH } };
-  expect(applyTimers(c)).toEqual(existsSync("/usr/bin/sg") ? [] : skipped(c, "/usr/bin/sg is missing"));
+test("Linux: the socket of Docker is looked for at /var/run/docker.sock", () => {
+  const h = host("linux", { id: "echo adm" }), c = { ...h.c, env: { PATH: h.c.env.PATH } };
+  let open = true;
+  try { accessSync("/var/run/docker.sock", constants.W_OK); } catch { open = false; }
+  expect(applyTimers(c)).toEqual(open ? [] : skipped(c, "the user may not write to /var/run/docker.sock and is not in the docker group"));
 });
 
 test("Linux: a failing systemctl is a warning with the command and what it said", () => {

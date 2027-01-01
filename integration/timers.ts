@@ -3,7 +3,7 @@
 // switched on when its file is created. A run first decides, by reading only, what it will do, then writes the names
 // it will switch on into timers.pending, and only then places the files: a name waits there until its timer is on, so
 // the next run completes a run that was cut short at any point or whose command failed.
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { accessSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -23,9 +23,9 @@ function skipped(c: TimerContext, reason: string): string {
 }
 
 function noSystemd(c: TimerContext): string | undefined {
-  // The units call sg by this path, and sg hands "%h/.local/bin/agent-docker …" to a shell as one line: only a home
-  // path of letters, digits and the signs no shell reads its own way arrives there as it is.
-  const sg = c.env.AGENT_DOCKER_SG ?? "/usr/bin/sg";
+  // Under a manager that may not write to the socket of Docker the units go through sg, and sg hands
+  // "%h/.local/bin/agent-docker …" to a shell as one line: only a home path of letters, digits and the signs no shell
+  // reads its own way arrives there as it is.
   if (/[^\p{L}\p{N}\/._+,:=@%-]/u.test(c.home)) return "the units cannot pass this home path to sg";
   if (!program(c, "systemctl")) return "systemctl is not in PATH";
   const manager = call(c, ["systemctl", "--user", "show-environment"]);
@@ -33,10 +33,14 @@ function noSystemd(c: TimerContext): string | undefined {
   // The units go to ~/.config/systemd/user, and a manager with its own XDG_CONFIG_HOME reads them from there instead.
   if (manager.output.split("\n").some(line => line.startsWith("XDG_CONFIG_HOME=") && line !== `XDG_CONFIG_HOME=${c.home}/.config`)) return "systemd reads user units from another directory: XDG_CONFIG_HOME is set for it";
   if (!program(c, "docker")) return "docker is not in PATH";
-  if (!existsSync(sg)) return `${sg} is missing`;
+  // The units reach Docker through its socket, which lets in root, the docker group and whoever else may write to it.
+  // The socket of a Docker that is not running may be missing, so the group is enough without it.
+  const socket = c.env.AGENT_DOCKER_SOCKET ?? "/var/run/docker.sock";
+  if (c.uid === 0 || writable(socket)) return;
   const groups = program(c, "id") ? call(c, ["id", "-nG"]) : undefined;
-  if (!groups || groups.failed || !groups.output.split(/\s+/).includes("docker")) return "the user is not in the docker group";
+  if (!groups || groups.failed || !groups.output.split(/\s+/).includes("docker")) return `the user may not write to ${socket} and is not in the docker group`;
 }
+function writable(path: string): boolean { try { accessSync(path, constants.W_OK); return true; } catch { return false; } }
 
 function systemd(c: TimerContext): string[] {
   const to = join(c.home, ".config/systemd/user"), files = survey(c, "systemd", to), wanted = due(c, files.filter(file => file.name.endsWith(".timer")));

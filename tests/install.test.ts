@@ -698,8 +698,8 @@ test("what the timers report is printed as warning lines and does not fail the i
 
 test("the timers are set up by the first run and brought back by the installer of the installed release", () => {
   const home = directory("home"), l = layout(home), imitations = directory("imitations"), journal = join(imitations, "journal");
-  for (const name of ["systemctl", "launchctl", "docker", "id", "sg"]) command(imitations, name, `echo "${name} $*" >> '${journal}'\n${name === "id" ? "echo docker" : ""}`);
-  const env = { PATH: `${imitations}:${bin}`, AGENT_DOCKER_SG: join(imitations, "sg") };
+  for (const name of ["systemctl", "launchctl", "docker", "id"]) command(imitations, name, `echo "${name} $*" >> '${journal}'\n${name === "id" ? "echo docker" : ""}`);
+  const env = { PATH: `${imitations}:${bin}`, AGENT_DOCKER_SOCKET: join(imitations, "docker.sock") };
   const to = join(home, lockf ? "Library/LaunchAgents" : ".config/systemd/user"), files = readdirSync(join(repo, "integration", lockf ? "launchd" : "systemd")).sort();
   const timer = files.find(name => !name.endsWith(".service"))!, switching = lockf ? `launchctl bootstrap gui/${process.getuid!()} ${join(to, timer)}` : `systemctl --user enable --now ${timer}`;
   expect(installer(tree("1.1.0"), home, ["--revision", revision(1)], env).stdout).toBe(`installed ${revision(1)} (1.1.0)\n`);
@@ -714,8 +714,8 @@ test("the timers are set up by the first run and brought back by the installer o
 test("a timer that could not be switched on is written down next to install.json and switched on by the next run", () => {
   const home = directory("home"), l = layout(home), imitations = directory("imitations"), journal = join(imitations, "journal"), broken = join(imitations, "broken");
   const refusing = `case "$1 $2" in "bootstrap "*|"--user enable") [ ! -e '${broken}' ];; "print "*) exit 113;; esac`;
-  for (const name of ["systemctl", "launchctl", "docker", "id", "sg"]) command(imitations, name, `echo "${name} $*" >> '${journal}'\n${name === "id" ? "echo docker" : name.endsWith("ctl") ? refusing : ""}`);
-  const env = { PATH: `${imitations}:${bin}`, AGENT_DOCKER_SG: join(imitations, "sg") };
+  for (const name of ["systemctl", "launchctl", "docker", "id"]) command(imitations, name, `echo "${name} $*" >> '${journal}'\n${name === "id" ? "echo docker" : name.endsWith("ctl") ? refusing : ""}`);
+  const env = { PATH: `${imitations}:${bin}`, AGENT_DOCKER_SOCKET: join(imitations, "docker.sock") };
   const files = readdirSync(join(repo, "integration", lockf ? "launchd" : "systemd")).sort(), switching = lockf ? "launchctl bootstrap" : "systemctl --user enable --now";
   writeFileSync(broken, "");
   const p = installer(tree("1.1.0"), home, ["--revision", revision(1)], env);
@@ -730,9 +730,9 @@ test("a timer that could not be switched on is written down next to install.json
 
 test("an error while the timers are set up is a warning and does not fail the installation", () => {
   const home = directory("home"), imitations = directory("imitations");
-  for (const name of ["systemctl", "launchctl", "docker", "id", "sg"]) command(imitations, name, name === "id" ? "echo docker" : "");
+  for (const name of ["systemctl", "launchctl", "docker", "id"]) command(imitations, name, name === "id" ? "echo docker" : "");
   writeFileSync(join(home, lockf ? "Library" : ".config"), "");
-  const p = installer(tree("1.1.0"), home, ["--revision", revision(1)], { PATH: `${imitations}:${bin}`, AGENT_DOCKER_SG: join(imitations, "sg") });
+  const p = installer(tree("1.1.0"), home, ["--revision", revision(1)], { PATH: `${imitations}:${bin}`, AGENT_DOCKER_SOCKET: join(imitations, "docker.sock") });
   expect(p.stdout).toStartWith(`installed ${revision(1)} (1.1.0)\nwarning: cleanup timers were not set up (E`);
   expect(p.stdout).toEndWith(`; run "agent-docker gc --apply" by hand, and "bun ${home}/.local/share/agent-docker/current/scripts/install.ts" to set them up later\n`);
   expect(p.stdout.trim().split("\n")).toHaveLength(2);
