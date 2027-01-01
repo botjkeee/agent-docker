@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { applyTimers, type TimerContext } from "../integration/timers.ts";
 import { command } from "./fake-macos.ts";
 
@@ -79,6 +79,39 @@ test("Linux: files of an earlier release are replaced without enabling their tim
   expect(applyTimers(h.c)).toEqual([]);
   for (const unit of units) expect(readFileSync(join(h.to, unit), "utf8")).toBe(readFileSync(join(integration, "systemd", unit), "utf8"));
   expect(h.calls()).toEqual([...probes, "systemctl --user daemon-reload"]);
+  expect(readdirSync(h.to).sort()).toEqual(units);
+});
+
+test.each([
+  ["linux", "timer", [".DS_Store", `${units[3]}.bak`, "notimer", "noservice", "extra.plist"]],
+  ["darwin", "plist", [".DS_Store", `${jobs[1]}.plist.bak`, "noplist", "extra.timer", "extra.service"]],
+] as const)("%s: whatever lies next to the units of the release and is no regular file of their kind is passed by", (platform, kind, names) => {
+  const h = host(platform), from = join(h.c.release, "integration", h.kind), own = join(h.c.home, "../own");
+  writeFileSync(own, "mine");
+  for (const name of names) writeFileSync(join(from, name), "left");
+  mkdirSync(join(from, `directory.${kind}`));
+  symlinkSync(own, join(from, `linked.${kind}`));
+  symlinkSync(join(h.c.home, "gone"), join(from, `dangling.${kind}`));
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readdirSync(h.to).sort()).toEqual(platform === "linux" ? units : jobs.map(job => `${job}.plist`));
+  expect(h.calls()).toEqual(platform === "linux" ? [...always, `systemctl --user enable --now ${units[1]}`, `systemctl --user enable --now ${units[3]}`] : jobs.map(job => `launchctl bootstrap gui/501 ${join(h.to, job)}.plist`));
+  expect(listed(h.c)).toBe("no file");
+});
+
+test.each(["linux", "darwin"] as const)("%s: units the release reaches through a linked directory are passed by", platform => {
+  const h = host(platform), from = join(h.c.release, "integration", h.kind), elsewhere = join(h.c.home, "../elsewhere");
+  renameSync(from, elsewhere);
+  symlinkSync(elsewhere, from);
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readdirSync(h.to)).toEqual([]);
+  expect(h.calls()).toEqual(platform === "linux" ? always : []);
+  expect(listed(h.c)).toBe("no file");
+});
+
+test("Linux: the units of a release that is itself reached through a link, as in a linked home, are set up", () => {
+  const h = host("linux"), linked = join(h.c.releases, "../linked");
+  symlinkSync(h.c.releases, linked);
+  expect(applyTimers({ ...h.c, releases: linked, release: join(linked, basename(h.c.release)) })).toEqual([]);
   expect(readdirSync(h.to).sort()).toEqual(units);
 });
 

@@ -97,10 +97,12 @@ function switchOn(c: TimerContext, file: Unit, commands: string[][]): string[] {
 }
 
 type Unit = { name: string; path: string; change: "created" | "updated" | "same" | "edited" };
-// Reads only: what placing would do with every file of the release.
+// Reads only: what placing would do with every unit of the release. A unit is a regular file of the installer's own
+// kind, reached through no link: whatever else lies in that directory, as what Finder leaves in an unpacked archive,
+// is passed by.
 function survey(c: TimerContext, kind: "systemd" | "launchd", to: string): Unit[] {
-  const from = join(c.release, "integration", kind), releases = realpathSync(c.releases);
-  return readdirSync(from).sort().map(name => {
+  const from = join(realpathSync(c.release), "integration", kind), releases = realpathSync(c.releases), own = kind === "systemd" ? /\.(service|timer)$/ : /\.plist$/;
+  return readdirSync(from).sort().filter(name => own.test(name) && plain(join(from, name))).map(name => {
     const path = join(to, name), found = lstatSync(path, { throwIfNoEntry: false });
     if (!found) return { name, path, change: "created" };
     // A link, a dangling one too, is the user's.
@@ -122,7 +124,11 @@ function place(c: TimerContext, kind: "systemd" | "launchd", to: string, files: 
   }
 }
 function sameFile(path: string, bytes: Buffer): boolean {
-  try { return realpathSync(path) === path && readFileSync(path).equals(bytes); } catch { return false; }
+  try { return plain(path) && readFileSync(path).equals(bytes); } catch { return false; }
+}
+// A regular file reached through no link.
+function plain(path: string): boolean {
+  try { return realpathSync(path) === path && lstatSync(path).isFile(); } catch { return false; }
 }
 function edited(files: Unit[]): string[] { return files.filter(file => file.change === "edited").map(file => `${file.path} was edited and is left as is`); }
 
