@@ -50,6 +50,13 @@ function bare(dir: string, recorded: string, version: string, cli = `console.log
   writeFileSync(join(dir, "src/cli.ts"), cli);
   return dir;
 }
+// Bun runs the index.ts of a directory it is given, so a directory under the name of cli.ts answers like a program.
+function cliDirectory(release: string, index: string): string {
+  rmSync(join(release, "src/cli.ts"));
+  mkdirSync(join(release, "src/cli.ts"));
+  writeFileSync(join(release, "src/cli.ts/index.ts"), index);
+  return release;
+}
 function lease(stateDir: string, text = '{"leases":[{"token":"held"}]}', name = "0123456789abcdef0123/feature.json"): string {
   const file = join(stateDir, name);
   mkdirSync(dirname(file), { recursive: true });
@@ -319,6 +326,7 @@ test.each([
     symlinkSync(join(bare(directory("copy"), revision(9), "1.0.0"), "src/cli.ts"), join(release, "src/cli.ts"));
     symlinkSync(release, l.current);
   }],
+  ["a link to a release whose cli.ts is a directory with a program inside", (l: ReturnType<typeof layout>) => symlinkSync(cliDirectory(bare(join(l.releases, revision(9)), revision(9), "1.0.0"), `console.log("agent-docker 1.0.0 (${revision(9)})");\n`), l.current)],
 ])("current that is %s is refused without changes", (_, create) => {
   const home = directory("home"), l = layout(home);
   mkdirSync(l.base, { recursive: true });
@@ -432,6 +440,7 @@ test.each([
     symlinkSync(join(copy, "src/cli.ts"), join(release, "src/cli.ts"));
   }],
   ["a directory without .revision whose program answers as the release", (release: string) => rmSync(join(bare(release, revision(2), "1.2.0", executed), ".revision"))],
+  ["a directory whose cli.ts is a directory with a program inside that answers as the release", (release: string) => cliDirectory(bare(release, revision(2), "1.2.0"), executed)],
 ])("a release directory that is %s is refused and never repaired", (_, create) => {
   const home = installed("1.1.0", 1), l = layout(home), r = revision(2), release = join(l.releases, r);
   create(release, join(layout(installed("1.2.0", 2)).releases, r));

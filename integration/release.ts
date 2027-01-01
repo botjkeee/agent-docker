@@ -45,11 +45,12 @@ export function inspect(p: Paths, s: Source, bun: string): Installed | undefined
   return { release, revision: basename(release), version };
 }
 // What a release is, for the link and for a directory found under the name of a new release alike: a directory right
-// inside releases, named by the revision its .revision holds, whose src/cli.ts is reached through no link. Releases made
-// before --version existed are releases too. Returns the real path.
+// inside releases, named by the revision its .revision holds, whose src/cli.ts is a regular file reached through no
+// link (of a directory bun would run the index.ts). Releases made before --version existed are releases too. Returns
+// the real path.
 function releaseDir(p: Paths, name: string): string | undefined {
   const dir = join(real(p.releases) ?? p.releases, name), cli = join(dir, "src/cli.ts");
-  return /^[0-9a-f]{40}$/.test(name) && real(cli) === cli && heldRevision(dir) === name ? dir : undefined;
+  return /^[0-9a-f]{40}$/.test(name) && real(cli) === cli && lstatSync(cli).isFile() && heldRevision(dir) === name ? dir : undefined;
 }
 function heldRevision(dir: string): string | undefined {
   try { return readFileSync(join(dir, ".revision"), "utf8").trim(); } catch { return undefined; }
