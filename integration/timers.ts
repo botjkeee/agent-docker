@@ -28,7 +28,10 @@ function noSystemd(c: TimerContext): string | undefined {
   const sg = c.env.AGENT_DOCKER_SG ?? "/usr/bin/sg";
   if (/[^\p{L}\p{N}\/._+,:=@%-]/u.test(c.home)) return "the units cannot pass this home path to sg";
   if (!program(c, "systemctl")) return "systemctl is not in PATH";
-  if (call(c, ["systemctl", "--user", "show-environment"]).failed) return "systemctl --user does not answer";
+  const manager = call(c, ["systemctl", "--user", "show-environment"]);
+  if (manager.failed) return "systemctl --user does not answer";
+  // The units go to ~/.config/systemd/user, and a manager with its own XDG_CONFIG_HOME reads them from there instead.
+  if (manager.output.split("\n").some(line => line.startsWith("XDG_CONFIG_HOME=") && line !== `XDG_CONFIG_HOME=${c.home}/.config`)) return "systemd reads user units from another directory: XDG_CONFIG_HOME is set for it";
   if (!program(c, "docker")) return "docker is not in PATH";
   if (!existsSync(sg)) return `${sg} is missing`;
   const groups = program(c, "id") ? call(c, ["id", "-nG"]) : undefined;
@@ -139,9 +142,9 @@ function edited(files: Unit[]): string[] { return files.filter(file => file.chan
 function program(c: TimerContext, name: string): string | null { return Bun.which(name, { PATH: c.env.PATH ?? "" }); }
 function call(c: TimerContext, command: string[]): { failed: boolean; output: string } {
   const p = spawnSync(program(c, command[0])!, command.slice(1), { env: c.env, encoding: "utf8", timeout: 30_000 });
-  return { failed: !!p.error || p.status !== 0, output: (p.error?.message || `${p.stderr}${p.stdout}`).trim().replace(/\s+/g, " ") };
+  return { failed: !!p.error || p.status !== 0, output: (p.error?.message || `${p.stderr}${p.stdout}`).trim() };
 }
 function failure(c: TimerContext, command: string[]): string[] {
   const result = call(c, command);
-  return result.failed ? [`"${command.join(" ")}" failed: ${result.output}`] : [];
+  return result.failed ? [`"${command.join(" ")}" failed: ${result.output.replace(/\s+/g, " ")}`] : [];
 }

@@ -473,6 +473,27 @@ test.each([
   expect(h.calls()).toEqual(calls);
 });
 
+// systemctl of a manager whose environment is the file "environment" next to it, a variable in a line as the real one prints it.
+const answering = '[ "$2" != show-environment ] || while IFS= read -r line; do printf "%s\\n" "$line"; done < "${0%/*}/environment"';
+test.each([
+  ["another directory", () => "/elsewhere"],
+  ["the usual directory with a slash after it", (home: string) => `${home}/.config/`],
+  ["a directory whose path only starts as the usual one", (home: string) => `${home}/.config-of-mine`],
+])("Linux: timers are skipped when XDG_CONFIG_HOME of the user's systemd is %s", (_, value) => {
+  const h = host("linux", { systemctl: answering });
+  writeFileSync(join(h.bin, "environment"), `HOME=${h.c.home}\nXDG_CONFIG_HOME=${value(h.c.home)}\nLANG=C\n`);
+  expect(applyTimers(h.c)).toEqual(skipped(h.c, "systemd reads user units from another directory: XDG_CONFIG_HOME is set for it"));
+  expect(readdirSync(h.c.home)).toEqual([]);
+  expect(h.calls()).toEqual(["systemctl --user show-environment"]);
+});
+
+test("Linux: XDG_CONFIG_HOME of the user's systemd that is ~/.config is no obstacle, and neither is that name inside other lines", () => {
+  const h = host("linux", { systemctl: answering });
+  writeFileSync(join(h.bin, "environment"), `MY_XDG_CONFIG_HOME=/elsewhere\nNOTE=$'see XDG_CONFIG_HOME=/elsewhere'\nXDG_CONFIG_HOME=${h.c.home}/.config\n`);
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readdirSync(h.to).sort()).toEqual(units);
+});
+
 test("Linux: sg is looked for at /usr/bin/sg", () => {
   const h = host("linux"), c = { ...h.c, env: { PATH: h.c.env.PATH } };
   expect(applyTimers(c)).toEqual(existsSync("/usr/bin/sg") ? [] : skipped(c, "/usr/bin/sg is missing"));
