@@ -14,7 +14,7 @@ function main(): number {
   if (rest.length || (option !== undefined && !(option === "--revision" && /^[0-9a-f]{40}$/.test(revision ?? "")))) throw new Refusal("usage: bun scripts/install.ts [--revision <40 hex digits>]");
   const home = homedir(), p = paths(home, process.env), s = source(resolve(import.meta.dir, ".."), revision);
   if (!locked) {
-    inspect(p, s); // refuse before the first change, which is the lock file
+    inspect(p, s, process.execPath); // refuse before the first change, which is the lock file
     mkdirSync(p.base, { recursive: true, mode: 0o700 });
     const lock = process.platform === "darwin" ? lockCommand(p.lock, 0) : ["flock", "--exclusive", "--nonblock", "--conflict-exit-code", "75", "--close", p.lock];
     const child = spawnSync(lock[0], [...lock.slice(1), process.execPath, import.meta.path, "_locked", ...args], { stdio: "inherit" });

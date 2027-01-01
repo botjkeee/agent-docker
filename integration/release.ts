@@ -28,11 +28,13 @@ export function source(dir: string, revision: string | undefined): Source {
 }
 
 type Installed = { release: string; revision: string; version: string };
-// Changes nothing: refuses a launcher or a layout this installer did not make and says what is installed now.
-export function inspect(p: Paths, s: Source): Installed | undefined {
+// Changes nothing: refuses paths the launcher cannot hold and a launcher or a layout this installer did not make, and
+// says what is installed now.
+export function inspect(p: Paths, s: Source, bun: string): Installed | undefined {
   if (!["linux", "darwin"].includes(process.platform)) throw new Refusal("agent-docker requires Linux or macOS");
-  const launcher = lstatSync(p.launcher, { throwIfNoEntry: false });
-  if (launcher && !(launcher.isFile() && readFileSync(p.launcher, "utf8").includes(`${p.current}/src/cli.ts`))) throw new Refusal(`${p.launcher} is not managed by this installer; update agent-docker the way it was installed`);
+  if (`${bun}${p.current}`.includes("'")) throw new Refusal("a path with a single quote cannot be written into the launcher");
+  const launcher = lstatSync(p.launcher, { throwIfNoEntry: false }), runs = launchLine(`${p.current}/src/cli.ts`);
+  if (launcher && !(launcher.isFile() && readFileSync(p.launcher, "utf8").split("\n").some(line => runs.test(line.trim())))) throw new Refusal(`${p.launcher} is not managed by this installer; update agent-docker the way it was installed`);
   if (!lstatSync(p.current, { throwIfNoEntry: false })) return;
   // Only a link can lead from its place next to releases into it.
   const release = real(p.current);
@@ -41,12 +43,16 @@ export function inspect(p: Paths, s: Source): Installed | undefined {
   if (newer(version, s.version)) throw new Refusal(`a newer version ${version} is installed; ${s.version} is not installed over it`);
   return { release, revision, version };
 }
+// The line a launcher starts the program with: exec <bun> <cli.ts> "$@", quoted or not. The path in a comment or as
+// the beginning of a longer name does not make a launcher ours.
+function launchLine(cli: string): RegExp {
+  return new RegExp(`^exec\\s+(?:'[^']+'|"[^"]+"|\\S+)\\s+['"]?${cli.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]?\\s+"\\$@"$`);
+}
 
 export type Outcome = { action: "installed" | "updated" | "unchanged"; revision: string; version: string; previous?: string };
 // The caller holds the installation lock.
 export function install(p: Paths, s: Source, bun: string): Outcome {
-  const before = inspect(p, s), release = join(p.releases, s.revision), changed = before?.revision !== s.revision;
-  if (`${bun}${p.current}`.includes("'")) throw new Refusal("a path with a single quote cannot be written into the launcher");
+  const before = inspect(p, s, bun), release = join(p.releases, s.revision), changed = before?.revision !== s.revision;
   if (changed) {
     publish(p, s, bun, release);
     if (before) refuseLeases(p);
@@ -55,10 +61,13 @@ export function install(p: Paths, s: Source, bun: string): Outcome {
     symlinkSync(release, next);
     renameSync(next, p.current);
   }
-  if (launcherBroken(p.launcher)) {
+  const launcher = `#!/bin/sh\nexec '${bun}' '${p.current}/src/cli.ts' "$@"\n`;
+  if (launcherStale(p.launcher, launcher)) {
     mkdirSync(dirname(p.launcher), { recursive: true });
-    atomic(p.launcher, `#!/bin/sh\nexec '${bun}' '${p.current}/src/cli.ts' "$@"\n`, 0o755);
+    atomic(p.launcher, launcher, 0o755);
   }
+  const answer = said(p.launcher, ["--version"]);
+  if (answer !== answerOf(s)) throw new Refusal(`${p.launcher} does not run the installed release (it answers "${answer}" instead of "${answerOf(s)}"); fix or remove it and re-run`);
   if (recordedRevision(p.record) !== s.revision) {
     atomic(p.record, JSON.stringify({ revision: s.revision, version: s.version, release, ...(before && changed ? { previousRelease: before.release } : {}), installed: new Date().toISOString() }, null, 2) + "\n", 0o600);
   }
@@ -68,7 +77,7 @@ export function install(p: Paths, s: Source, bun: string): Outcome {
 // The tree is built next to its final name and renamed once it answers. What already lies under that name is never
 // repaired or removed: it is taken only if it is a directory that answers as this release.
 function publish(p: Paths, s: Source, bun: string, release: string): void {
-  const expected = `agent-docker ${s.version} (${s.revision})`, present = lstatSync(release, { throwIfNoEntry: false });
+  const expected = answerOf(s), present = lstatSync(release, { throwIfNoEntry: false });
   if (present && !(present.isDirectory() && said(bun, [join(release, "src/cli.ts"), "--version"]) === expected)) throw new Refusal(`${release} is not a complete release of ${s.revision}; remove it and re-run`);
   mkdirSync(p.releases, { recursive: true, mode: 0o700 });
   for (const left of readdirSync(p.releases).filter(name => name.startsWith(".staging-"))) rmSync(join(p.releases, left), { recursive: true, force: true });
@@ -105,12 +114,14 @@ function readable<T>(path: string, read: () => T, missing: T): T {
   }
 }
 
-// Missing, or written by this installer for a bun that is gone. A launcher of any other form stays as it is.
-function launcherBroken(path: string): boolean {
+// Missing, or of the very form this installer writes, but for another bun. A launcher of any other form stays as it is.
+function launcherStale(path: string, launcher: string): boolean {
   if (!existsSync(path)) return true;
-  const bun = /^exec '([^']+)' /m.exec(readFileSync(path, "utf8"))?.[1];
-  return bun !== undefined && !existsSync(bun);
+  const present = readFileSync(path, "utf8");
+  return present !== launcher && /^#!\/bin\/sh\nexec '[^']+' '[^']+' "\$@"\n$/.test(present);
 }
+// What --version of the release prints.
+function answerOf(s: Source): string { return `agent-docker ${s.version} (${s.revision})`; }
 function recordedRevision(path: string): unknown {
   try { return JSON.parse(readFileSync(path, "utf8")).revision; } catch { return undefined; }
 }
@@ -130,7 +141,7 @@ function atomic(path: string, text: string, mode: number): void {
 }
 // What the command prints, or why it printed nothing.
 function said(command: string, args: string[]): string {
-  try { return run(command, args).toString().trim(); } catch (error: any) { return error.message; }
+  try { return run(command, args).toString().trim(); } catch (error: any) { return error.message.trim(); }
 }
 function run(command: string, args: string[], input?: Buffer): Buffer {
   const p = spawnSync(command, args, { input, timeout: 120_000, maxBuffer: Infinity });

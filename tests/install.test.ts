@@ -109,11 +109,11 @@ test("another system is refused and leaves nothing on the disk", () => {
 });
 
 test("a home with a single quote in its path gets no launcher that sh would misread", () => {
-  const home = directory("it's"), l = layout(home);
+  const home = directory("it's");
   const p = installer(tree("1.1.0"), home, ["--revision", revision(1)]);
   expect(p.status).toBe(1);
-  expect(p.stderr).toContain("single quote");
-  expect(existsSync(l.releases) || existsSync(l.launcher)).toBe(false);
+  expect(p.stderr).toBe("a path with a single quote cannot be written into the launcher\n");
+  expect(readdirSync(home)).toEqual([]);
 });
 
 test("a missing lock command fails the installation before it starts", () => {
@@ -242,6 +242,14 @@ test.each([
   ["leads into a manual clone", (file: string) => writeFileSync(file, '#!/bin/sh\nexec bun "$HOME/projects/agent-docker/src/cli.ts" "$@"\n', { mode: 0o755 })],
   ["is a link", (file: string, l: ReturnType<typeof layout>) => { writeFileSync(file + ".real", `#!/bin/sh\nexec bun '${l.current}/src/cli.ts' "$@"\n`); symlinkSync(file + ".real", file); }],
   ["is a directory", (file: string) => mkdirSync(file)],
+  ["names the installed program only in a comment", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\n# exec bun '${l.current}/src/cli.ts' "$@"\nexec bun /opt/agent-docker/src/cli.ts "$@"\n`)],
+  ["names it as an argument of another command", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nnice exec bun '${l.current}/src/cli.ts' "$@"\n`)],
+  ["runs cli.ts.local", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec bun '${l.current}/src/cli.ts.local' "$@"\n`)],
+  ["runs a file of a name one sign away", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec bun '${l.current}/src/cli-ts' "$@"\n`)],
+  ["runs a file that only ends like the installed program", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec bun /mnt${l.current}/src/cli.ts "$@"\n`)],
+  ["passes words of its own after the arguments", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec bun '${l.current}/src/cli.ts' "$@" --json\n`)],
+  ["does not pass the arguments", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec bun '${l.current}/src/cli.ts'\n`)],
+  ["has the path in two lines", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec bun\n'${l.current}/src/cli.ts' "$@"\n`)],
 ])("a launcher that %s is refused and left alone", (_, create) => {
   const home = directory("home"), l = layout(home);
   mkdirSync(dirname(l.launcher), { recursive: true });
@@ -372,16 +380,54 @@ test("an update interrupted right after publishing the release or switching the 
   expect(answer(home)).toBe(`agent-docker 1.2.0 (${revision(2)})\n`);
 });
 
-test("a launcher whose bun is gone is written again, any other one stays", () => {
-  const home = installed("1.1.0", 1), l = layout(home), r = revision(1), source = tree("1.1.0");
-  const own = `#!/bin/sh\nexport LANG=C\nexec bun '${l.current}/src/cli.ts' "$@"\n`;
-  writeFileSync(l.launcher, own);
-  expect(outcome(installer(source, home, ["--revision", r]))).toBe(`unchanged ${r} (1.1.0)`);
-  expect(readFileSync(l.launcher, "utf8")).toBe(own);
-  writeFileSync(l.launcher, `#!/bin/sh\nexec '${join(home, "gone/bun")}' '${l.current}/src/cli.ts' "$@"\n`);
-  expect(outcome(installer(source, home, ["--revision", r]))).toBe(`unchanged ${r} (1.1.0)`);
-  expect(readFileSync(l.launcher, "utf8")).toBe(`#!/bin/sh\nexec '${process.execPath}' '${l.current}/src/cli.ts' "$@"\n`);
+test("a launcher of the installer's own form is written again for the bun that runs the installer", () => {
+  const home = installed("1.1.0", 1), l = layout(home), r = revision(1), source = tree("1.1.0"), other = join(home, "other/bun");
+  const written = (bun: string) => `#!/bin/sh\nexec '${bun}' '${l.current}/src/cli.ts' "$@"\n`;
+  mkdirSync(dirname(other)); symlinkSync(process.execPath, other);
+  for (const bun of [join(home, "gone/bun"), other]) {
+    writeFileSync(l.launcher, written(bun));
+    expect(outcome(installer(source, home, ["--revision", r]))).toBe(`unchanged ${r} (1.1.0)`);
+    expect(readFileSync(l.launcher, "utf8")).toBe(written(process.execPath));
+  }
   expect(readdirSync(dirname(l.launcher))).toEqual(["agent-docker"]);
+});
+
+test.each([
+  ["with a line of its own", (bun: string, cli: string) => `#!/bin/sh\nexport LANG=C\nexec '${bun}' '${cli}' "$@"\n`],
+  ["with other spaces and quotes", (bun: string, cli: string) => `#!/bin/sh\n\texec  "${bun}"\t"${cli}"  "$@"  \n`],
+  ["without quotes", (bun: string, cli: string) => `#!/bin/sh\nexec ${bun} ${cli} "$@"\n`],
+  ["under another interpreter line", (bun: string, cli: string) => `#!/bin/sh -e\nexec '${bun}' '${cli}' "$@"\n`],
+  ["without the last line break", (bun: string, cli: string) => `#!/bin/sh\nexec '${bun}' '${cli}' "$@"`],
+  ["for another bun, with a line of its own", (_: string, cli: string, other: string) => `#!/bin/sh\nexec '${other}' '${cli}' "$@"\n# by hand\n`],
+])("a launcher %s that runs the installed program stays as it is", (_, text) => {
+  const home = installed("1.1.0", 1), l = layout(home), other = join(home, "other/bun");
+  mkdirSync(dirname(other)); symlinkSync(process.execPath, other);
+  const own = text(process.execPath, `${l.current}/src/cli.ts`, other);
+  writeFileSync(l.launcher, own);
+  const p = installer(tree("1.2.0"), home, ["--revision", revision(2)]);
+  expect(p.stderr).toBe("");
+  expect(outcome(p)).toBe(`updated ${revision(2)} (1.2.0)`);
+  expect(readFileSync(l.launcher, "utf8")).toBe(own);
+});
+
+test.each([
+  ["answers with something else", (l: ReturnType<typeof layout>) => `#!/bin/sh\n[ "$1" != --version ] || { echo agent-docker 0.0.1; exit 0; }\nexec '${process.execPath}' '${l.current}/src/cli.ts' "$@"\n`, () => 'it answers "agent-docker 0.0.1" instead'],
+  ["cannot start its bun", (l: ReturnType<typeof layout>) => `#!/bin/sh\nexec bun '${l.current}/src/cli.ts' "$@"\n`, (l: ReturnType<typeof layout>) => `it answers "${l.launcher} --version failed: `],
+])("a launcher of another form that %s is refused, and nothing is written over it", (_, text, said) => {
+  const home = installed("1.1.0", 1), l = layout(home), r = revision(2), record = readFileSync(l.record, "utf8");
+  writeFileSync(l.launcher, text(l));
+  for (const action of ["updated", "unchanged"]) { // the link is switched by the first run; the second one finds it switched
+    const p = installer(tree("1.2.0"), home, ["--revision", r]);
+    expect(p.status).toBe(1);
+    expect(p.stdout).toBe("");
+    expect(p.stderr).toStartWith(`${l.launcher} does not run the installed release (${said(l)}`);
+    expect(p.stderr).toEndWith(`instead of "agent-docker 1.2.0 (${r})"); fix or remove it and re-run\n`);
+    expect([readFileSync(l.launcher, "utf8"), readFileSync(l.record, "utf8"), action]).toEqual([text(l), record, action]);
+  }
+  rmSync(l.launcher);
+  expect(outcome(installer(tree("1.2.0"), home, ["--revision", r]))).toBe(`unchanged ${r} (1.2.0)`);
+  expect(answer(home)).toBe(`agent-docker 1.2.0 (${r})\n`);
+  expect(JSON.parse(readFileSync(l.record, "utf8")).revision).toBe(r);
 });
 
 test("a second installer refuses at once while the first one holds the lock", async () => {
