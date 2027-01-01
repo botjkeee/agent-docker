@@ -57,18 +57,20 @@ function usersService(files: Unit[], timer: Unit): Unit | undefined {
 
 function launchd(c: TimerContext): string[] {
   const to = join(c.home, "Library/LaunchAgents"), files = survey(c, "launchd", to), domain = `gui/${c.uid}`, wanted = due(c, files);
-  const plans = files.flatMap(file => {
+  const plans = files.flatMap((file): { file: Unit; commands: string[][]; left?: string }[] => {
     const job = `${domain}/${file.name.replace(/\.plist$/, "")}`, load = ["launchctl", "bootstrap", domain, file.path];
     if (file.change === "created") return [{ file, commands: [load] }];
     if (file.change !== "updated" && !wanted.includes(file)) return [];
-    // A loaded job is loaded anew. One the user unloaded stays unloaded; one this installer unloaded is wanted.
+    // A loaded job is loaded anew, and one this installer unloaded is wanted. Any other job that print does not show
+    // stays unloaded: the user unloaded it, or print itself failed, which cannot be told apart. The run says so.
     if (!call(c, ["launchctl", "print", job]).failed) return [{ file, commands: [["launchctl", "bootout", job], load] }];
-    return wanted.includes(file) ? [{ file, commands: [load] }] : [];
+    if (wanted.includes(file)) return [{ file, commands: [load] }];
+    return [{ file, commands: [], left: `${file.path} was updated; its job is not loaded and is left so ("${load.join(" ")}" loads it)` }];
   });
-  setPending(c, plans.map(plan => plan.file.name));
+  setPending(c, plans.filter(plan => !plan.left).map(plan => plan.file.name));
   mkdirSync(join(c.home, "Library/Logs"), { recursive: true });
   place(c, "launchd", to, files);
-  return [...edited(files), ...plans.flatMap(plan => switchOn(c, plan.file, plan.commands))];
+  return [...edited(files), ...plans.flatMap(plan => plan.left ? [plan.left] : switchOn(c, plan.file, plan.commands))];
 }
 
 // What has to be switched on whatever its state is: created now, or named by a run that did not get that far.

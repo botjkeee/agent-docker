@@ -383,14 +383,17 @@ test("macOS: the first run copies the jobs and loads them", () => {
 });
 
 test.each([
-  ["loaded", "", (job: string, file: string) => [`launchctl print gui/501/${job}`, `launchctl bootout gui/501/${job}`, `launchctl bootstrap gui/501 ${file}`]],
-  ["not loaded", '[ "$1" != print ] || exit 113', (job: string) => [`launchctl print gui/501/${job}`]],
-])("macOS: an updated job that is %s is reloaded only if it was loaded", (_, launchctl, expected) => {
+  ["loaded", "", (job: string, file: string) => [`launchctl print gui/501/${job}`, `launchctl bootout gui/501/${job}`, `launchctl bootstrap gui/501 ${file}`], () => []],
+  ["not loaded", '[ "$1" != print ] || exit 113', (job: string) => [`launchctl print gui/501/${job}`], (file: string) => [`${file} was updated; its job is not loaded and is left so ("launchctl bootstrap gui/501 ${file}" loads it)`]],
+])("macOS: an updated job that is %s is reloaded only if it was loaded, and one left unloaded is reported", (_, launchctl, expected, warnings) => {
   const h = host("darwin", { launchctl }), job = jobs[1], file = join(h.to, `${job}.plist`);
   applyTimers({ ...h.c, release: release(h.c.releases, "old", [`launchd/${job}.plist`]) }); h.calls();
-  expect(applyTimers(h.c)).toEqual([]);
+  expect(applyTimers(h.c)).toEqual(warnings(file));
   expect(readFileSync(file, "utf8")).toBe(readFileSync(join(integration, "launchd", `${job}.plist`), "utf8"));
   expect(h.calls()).toEqual(expected(job, file));
+  expect(listed(h.c)).toBe("no file");
+  expect(applyTimers(h.c)).toEqual([]); // the file is the same now: nothing to report
+  expect(h.calls()).toEqual([]);
 });
 
 test("macOS: an edited job stays, with a warning, and is not loaded", () => {
