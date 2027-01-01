@@ -182,6 +182,40 @@ test("Linux: the names are written down before the first command that changes an
   expect(listed(h.c)).toBe("no file");
 });
 
+test.each([
+  ["linux", units[2], [units[0], units[1]], [units[1], units[3]]],
+  ["darwin", `${jobs[1]}.plist`, [`${jobs[0]}.plist`], jobs.map(job => `${job}.plist`)],
+] as const)("%s: a timer placed by a run that failed on a later file is switched on by the next run", (platform, later, placed, names) => {
+  const h = host(platform), obstacle = join(h.to, `${later}.tmp`);
+  mkdirSync(obstacle, { recursive: true }); // no file to remove, so this one cannot be placed
+  const warnings = applyTimers(h.c);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toStartWith("cleanup timers were not set up (");
+  expect(readdirSync(h.to).sort()).toEqual([...placed, `${later}.tmp`]);
+  expect(listed(h.c)).toEqual(names);
+  expect(h.calls()).toEqual(platform === "linux" ? probes : []);
+  rmSync(obstacle, { recursive: true });
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(h.calls()).toEqual(platform === "linux"
+    ? [...always, ...names.map(name => `systemctl --user enable --now ${name}`)]
+    : [`launchctl print gui/501/${jobs[0]}`, ...names.map(name => `launchctl bootstrap gui/501 ${join(h.to, name)}`)]);
+  expect(listed(h.c)).toBe("no file");
+});
+
+test.each(["linux", "darwin"] as const)("%s: nothing is placed when timers.pending cannot be written, and the next run starts over", platform => {
+  const h = host(platform), c = { ...h.c, pending: join(h.c.home, "../missing/timers.pending") };
+  const warnings = applyTimers(c);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toStartWith("cleanup timers were not set up (ENOENT");
+  expect(readdirSync(c.home)).toEqual([]);
+  expect(h.calls()).toEqual(platform === "linux" ? probes : []);
+  mkdirSync(join(c.home, "../missing"));
+  expect(applyTimers(c)).toEqual([]);
+  expect(readdirSync(h.to).sort()).toEqual(platform === "linux" ? units : jobs.map(job => `${job}.plist`));
+  expect(h.calls()).toHaveLength(platform === "linux" ? 5 : 2);
+  expect(listed(c)).toBe("no file");
+});
+
 test("Linux: an edited timer is not enabled even when timers.pending names it", () => {
   const h = host("linux"), edited = join(h.to, units[3]);
   applyTimers(h.c); h.calls();

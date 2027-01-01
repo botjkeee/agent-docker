@@ -1,7 +1,8 @@
 // Cleanup timers: systemd user units on Linux, launchd jobs on macOS. What belongs to the user stays: a file is replaced
 // only while it equals the one of some release, and a timer that already exists keeps its enabled state. A timer is
-// switched on when its file is created; its name waits in timers.pending until that has succeeded, so the next run
-// completes one that was cut short or whose command failed.
+// switched on when its file is created. A run first decides, by reading only, what it will do, then writes the names
+// it will switch on into timers.pending, and only then places the files: a name waits there until its timer is on, so
+// the next run completes a run that was cut short at any point or whose command failed.
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -34,16 +35,16 @@ function noSystemd(c: TimerContext): string | undefined {
 }
 
 function systemd(c: TimerContext): string[] {
-  const files = place(c, "systemd", join(c.home, ".config/systemd/user")), timers = due(c, files.filter(file => file.name.endsWith(".timer")));
+  const to = join(c.home, ".config/systemd/user"), files = survey(c, "systemd", to), timers = due(c, files.filter(file => file.name.endsWith(".timer")));
   setPending(c, timers.map(file => file.name));
+  place(c, "systemd", to, files);
   // On every run: one that failed after updated units would never be repeated by a run that finds the files the same.
   const reload = failure(c, ["systemctl", "--user", "daemon-reload"]);
   return [...edited(files), ...reload, ...timers.flatMap(file => switchOn(c, file, [["systemctl", "--user", "enable", "--now", file.name]]))];
 }
 
 function launchd(c: TimerContext): string[] {
-  mkdirSync(join(c.home, "Library/Logs"), { recursive: true });
-  const files = place(c, "launchd", join(c.home, "Library/LaunchAgents")), domain = `gui/${c.uid}`, wanted = due(c, files);
+  const to = join(c.home, "Library/LaunchAgents"), files = survey(c, "launchd", to), domain = `gui/${c.uid}`, wanted = due(c, files);
   const plans = files.flatMap(file => {
     const job = `${domain}/${file.name.replace(/\.plist$/, "")}`, load = ["launchctl", "bootstrap", domain, file.path];
     if (file.change === "created") return [{ file, commands: [load] }];
@@ -53,53 +54,61 @@ function launchd(c: TimerContext): string[] {
     return wanted.includes(file) ? [{ file, commands: [load] }] : [];
   });
   setPending(c, plans.map(plan => plan.file.name));
+  mkdirSync(join(c.home, "Library/Logs"), { recursive: true });
+  place(c, "launchd", to, files);
   return [...edited(files), ...plans.flatMap(plan => switchOn(c, plan.file, plan.commands))];
 }
 
 // What has to be switched on whatever its state is: created now, or named by a run that did not get that far.
-function due(c: TimerContext, files: Placed[]): Placed[] {
+function due(c: TimerContext, files: Unit[]): Unit[] {
   const names = pending(c);
   return files.filter(file => file.change === "created" || (file.change !== "edited" && names.includes(file.name)));
 }
 function pending(c: TimerContext): string[] {
   try { const names: unknown = JSON.parse(readFileSync(c.pending, "utf8")); return Array.isArray(names) ? names : []; } catch { return []; }
 }
-// Written before the first command that changes anything.
+// Written before the first file is placed: if that fails, the run has changed nothing and the next one starts over.
 function setPending(c: TimerContext, names: string[]): void {
   if (names.length) atomic(c.pending, JSON.stringify(names) + "\n", 0o600); else rmSync(c.pending, { force: true });
 }
 // The last command is the one that switches the timer on: once it succeeds, the name leaves timers.pending.
-function switchOn(c: TimerContext, file: Placed, commands: string[][]): string[] {
+function switchOn(c: TimerContext, file: Unit, commands: string[][]): string[] {
   const failures = commands.map(command => failure(c, command));
   if (!failures.at(-1)!.length) setPending(c, pending(c).filter(name => name !== file.name));
   return failures.flat();
 }
 
-type Placed = { name: string; path: string; change: "created" | "updated" | "same" | "edited" };
-function place(c: TimerContext, kind: "systemd" | "launchd", to: string): Placed[] {
+type Unit = { name: string; path: string; change: "created" | "updated" | "same" | "edited" };
+// Reads only: what placing would do with every file of the release.
+function survey(c: TimerContext, kind: "systemd" | "launchd", to: string): Unit[] {
   const from = join(c.release, "integration", kind), releases = realpathSync(c.releases);
-  mkdirSync(to, { recursive: true });
   return readdirSync(from).sort().map(name => {
-    const path = join(to, name), fresh = readFileSync(join(from, name)), found = lstatSync(path, { throwIfNoEntry: false });
+    const path = join(to, name), found = lstatSync(path, { throwIfNoEntry: false });
+    if (!found) return { name, path, change: "created" };
     // A link, a dangling one too, is the user's.
-    if (found?.isSymbolicLink()) return { name, path, change: "edited" };
-    const present = found ? readFileSync(path) : undefined;
-    if (present?.equals(fresh)) return { name, path, change: "same" };
+    if (found.isSymbolicLink()) return { name, path, change: "edited" };
+    const present = readFileSync(path);
+    if (present.equals(readFileSync(join(from, name)))) return { name, path, change: "same" };
     // A released file lies in releases/<revision> and is reached through no link: a copy the user keeps next to the
     // releases and a link to the user's own file are not one.
-    if (present && !readdirSync(releases).some(release => /^[0-9a-f]{40}$/.test(release) && sameFile(join(releases, release, "integration", kind, name), present))) return { name, path, change: "edited" };
-    // A link under the temporary name is removed itself, and the copy is created anew.
-    const temporary = `${path}.tmp`;
-    rmSync(temporary, { force: true });
-    copyFileSync(join(from, name), temporary, constants.COPYFILE_EXCL);
-    renameSync(temporary, path);
-    return { name, path, change: present ? "updated" : "created" };
+    const released = readdirSync(releases).some(release => /^[0-9a-f]{40}$/.test(release) && sameFile(join(releases, release, "integration", kind, name), present));
+    return { name, path, change: released ? "updated" : "edited" };
   });
+}
+function place(c: TimerContext, kind: "systemd" | "launchd", to: string, files: Unit[]): void {
+  mkdirSync(to, { recursive: true });
+  for (const file of files.filter(file => file.change === "created" || file.change === "updated")) {
+    // A link under the temporary name is removed itself, and the copy is created anew.
+    const temporary = `${file.path}.tmp`;
+    rmSync(temporary, { force: true });
+    copyFileSync(join(c.release, "integration", kind, file.name), temporary, constants.COPYFILE_EXCL);
+    renameSync(temporary, file.path);
+  }
 }
 function sameFile(path: string, bytes: Buffer): boolean {
   try { return realpathSync(path) === path && readFileSync(path).equals(bytes); } catch { return false; }
 }
-function edited(files: Placed[]): string[] { return files.filter(file => file.change === "edited").map(file => `${file.path} was edited and is left as is`); }
+function edited(files: Unit[]): string[] { return files.filter(file => file.change === "edited").map(file => `${file.path} was edited and is left as is`); }
 
 function program(c: TimerContext, name: string): string | null { return Bun.which(name, { PATH: c.env.PATH ?? "" }); }
 function call(c: TimerContext, command: string[]): { failed: boolean; output: string } {
