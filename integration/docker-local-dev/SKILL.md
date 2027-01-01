@@ -12,7 +12,7 @@ Reproduce the project's real environment and isolate each worktree. On hosts wit
 1. Inspect production manifests, CI, existing Compose/Dockerfiles, migrations, extensions and runtime constraints. Match production-compatible versions; upgrades are separate work.
 2. For a new unconstrained service, verify stable releases and supported image tags from the official source. Exclude previews and pin a meaningful tag, never `latest`.
 3. Inspect `agent-docker status`, `docker compose ls`, `docker ps` with labels/ports, and `ss -ltn` (macOS: `lsof -nP -iTCP -sTCP:LISTEN`) before choosing an environment or port. Unknown existing resources are protected.
-4. Keep Compose resource names scoped to its project. Remove `container_name`; do not assign global names to nonexternal networks or volumes. Keep databases and application code separate between worktrees unless sharing is intentional.
+4. Keep Compose resource names scoped to its project. Remove `container_name`; do not assign global names to nonexternal networks or volumes. Keep databases and application code separate between worktrees unless sharing is intentional; a separate database on a shared server counts as separate.
 5. Add healthchecks and make dependents wait for readiness. Validate Compose with `docker compose config --quiet`.
 
 ## Finite tests with agent-docker
@@ -37,6 +37,15 @@ services:
 Inside the wrapped command, discover the address with `agent-docker port "$AGENT_DOCKER_ENV" db 5432`. If a fixed port is required, check it is free and choose another loopback port on collision. Leave the current owner running.
 
 The wrapped command must wait for its children. Do not daemonize unregistered background work from `run`.
+
+## Shared Postgres, one database per run
+
+- When worktrees of one project need the same Postgres version and settings, share one server. Keep it in its own Compose file without `build` or bind mounts. Every task runs the same command: `agent-docker run <project>-db -f compose.db.yaml --disposable-volumes -- ./scripts/test-local.sh`.
+- Each run creates its own database `<project>_test_<date>_<random>`, migrates it, gives tests only that URL, and drops it at the end, even after a failure. Never migrate, truncate or test in another run's database.
+- If the project's tests cannot do this yet, keep a separate container per worktree.
+- Set `max_connections` for the expected number of parallel runs (default is 100) and keep pools small.
+- A killed run leaves its database behind. Drop only databases with this prefix that are over a day old and have no connections.
+- Use a separate server if the version or configuration differs, or if tests change roles or server settings. Never share between projects.
 
 ## Intentional sharing and manual previews
 
