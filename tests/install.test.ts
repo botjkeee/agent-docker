@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -384,29 +384,31 @@ test("only directories of the installer's own staging form are removed from rele
   for (const name of kept) expect(readdirSync(join(l.releases, name))).toEqual(["file"]);
 });
 
-test("what an interrupted switch or write left behind does not get in the way", () => {
+test("what an interrupted switch left behind does not get in the way, and a file under a fixed temporary name stays", () => {
   const home = directory("home"), l = layout(home), r = revision(1);
   mkdirSync(dirname(l.launcher), { recursive: true }); mkdirSync(l.base, { recursive: true });
   symlinkSync(join(l.releases, "gone"), l.current + ".next");
-  writeFileSync(l.launcher + ".tmp", "half", { mode: 0o600 });
-  writeFileSync(l.record + ".tmp", "half", { mode: 0o644 });
+  writeFileSync(l.launcher + ".tmp", "mine", { mode: 0o600 });
+  writeFileSync(l.record + ".tmp", "mine", { mode: 0o644 });
   expect(outcome(installer(tree("1.1.0"), home, ["--revision", r]))).toBe(`installed ${r} (1.1.0)`);
   expect(answer(home)).toBe(`agent-docker 1.1.0 (${r})\n`);
   expect([mode(l.launcher), mode(l.record)]).toEqual([0o755, 0o600]);
-  expect(readdirSync(l.base).sort()).toEqual(["current", "install.json", "install.lock", "releases"]);
-  expect(readdirSync(dirname(l.launcher))).toEqual(["agent-docker"]);
+  expect([l.launcher, l.record].map(path => [readFileSync(path + ".tmp", "utf8"), mode(path + ".tmp")])).toEqual([["mine", 0o600], ["mine", 0o644]]);
+  expect(readdirSync(l.base).sort()).toEqual(["current", "install.json", "install.json.tmp", "install.lock", "releases"]);
+  expect(readdirSync(dirname(l.launcher)).sort()).toEqual(["agent-docker", "agent-docker.tmp"]);
 });
 
-test("a link left under a temporary name is removed, never written through", () => {
+test("a link under a fixed temporary name stays and is never written through", () => {
   const home = directory("home"), l = layout(home), r = revision(1), kept = join(directory("elsewhere"), "kept");
   mkdirSync(dirname(l.launcher), { recursive: true }); mkdirSync(l.base, { recursive: true });
   writeFileSync(kept, "kept", { mode: 0o600 });
   symlinkSync(kept, l.launcher + ".tmp"); symlinkSync(kept + ".gone", l.record + ".tmp");
   expect(outcome(installer(tree("1.1.0"), home, ["--revision", r]))).toBe(`installed ${r} (1.1.0)`);
   expect([readFileSync(kept, "utf8"), mode(kept), existsSync(kept + ".gone")]).toEqual(["kept", 0o600, false]);
+  expect([readlinkSync(l.launcher + ".tmp"), readlinkSync(l.record + ".tmp")]).toEqual([kept, kept + ".gone"]);
   expect([l.launcher, l.record].map(path => lstatSync(path).isFile())).toEqual([true, true]);
   expect([mode(l.launcher), mode(l.record)]).toEqual([0o755, 0o600]);
-  expect(readdirSync(dirname(l.launcher))).toEqual(["agent-docker"]);
+  expect(readdirSync(dirname(l.launcher)).sort()).toEqual(["agent-docker", "agent-docker.tmp"]);
 });
 
 test.each([

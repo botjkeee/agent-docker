@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { applyTimers, type TimerContext } from "../integration/timers.ts";
@@ -182,19 +182,20 @@ test("Linux: the names are written down before the first command that changes an
   expect(listed(h.c)).toBe("no file");
 });
 
-test.each([
+// Root reads a file whatever its mode is.
+test.each(process.getuid!() === 0 ? [] : [
   ["linux", units[2], [units[0], units[1]], [units[1], units[3]]],
   ["darwin", `${jobs[1]}.plist`, [`${jobs[0]}.plist`], jobs.map(job => `${job}.plist`)],
 ] as const)("%s: a timer placed by a run that failed on a later file is switched on by the next run", (platform, later, placed, names) => {
-  const h = host(platform), obstacle = join(h.to, `${later}.tmp`);
-  mkdirSync(obstacle, { recursive: true }); // no file to remove, so this one cannot be placed
+  const h = host(platform), unreadable = join(h.c.release, "integration", h.kind, later);
+  chmodSync(unreadable, 0); // cannot be copied, so this one cannot be placed
   const warnings = applyTimers(h.c);
   expect(warnings).toHaveLength(1);
   expect(warnings[0]).toStartWith("cleanup timers were not set up (");
-  expect(readdirSync(h.to).sort()).toEqual([...placed, `${later}.tmp`]);
+  expect(readdirSync(h.to).sort()).toEqual([...placed]);
   expect(listed(h.c)).toEqual(names);
   expect(h.calls()).toEqual(platform === "linux" ? probes : []);
-  rmSync(obstacle, { recursive: true });
+  chmodSync(unreadable, 0o644);
   expect(applyTimers(h.c)).toEqual([]);
   expect(h.calls()).toEqual(platform === "linux"
     ? [...always, ...names.map(name => `systemctl --user enable --now ${name}`)]
@@ -320,16 +321,17 @@ test.each([["linux", ".config"], ["darwin", "Library"]] as const)("%s: an error 
   expect(readdirSync(h.c.home)).toEqual([occupied]);
 });
 
-test.each([["linux", units[3]], ["darwin", `${jobs[1]}.plist`]] as const)("%s: a link left under the temporary name of %s is removed, never written through", (platform, name) => {
-  const h = host(platform), kept = join(h.c.home, "kept");
+test.each([["linux", units[3], units[2]], ["darwin", `${jobs[1]}.plist`, `${jobs[0]}.plist`]] as const)("%s: what lies under a fixed temporary name of a unit, a link or a file, stays and is never written through", (platform, name, other) => {
+  const h = host(platform), kept = join(h.c.home, "kept"), all = platform === "linux" ? units : jobs.map(job => `${job}.plist`);
   mkdirSync(h.to, { recursive: true });
   writeFileSync(kept, "kept");
   symlinkSync(kept, join(h.to, `${name}.tmp`));
+  writeFileSync(join(h.to, `${other}.tmp`), "mine");
   expect(applyTimers(h.c)).toEqual([]);
-  expect(readFileSync(kept, "utf8")).toBe("kept");
+  expect([readFileSync(kept, "utf8"), readlinkSync(join(h.to, `${name}.tmp`)), readFileSync(join(h.to, `${other}.tmp`), "utf8")]).toEqual(["kept", kept, "mine"]);
   expect(lstatSync(join(h.to, name)).isFile()).toBe(true);
-  expect(readFileSync(join(h.to, name), "utf8")).toBe(readFileSync(join(integration, h.kind, name), "utf8"));
-  expect(readdirSync(h.to).sort()).toEqual(platform === "linux" ? units : jobs.map(job => `${job}.plist`));
+  for (const unit of all) expect(readFileSync(join(h.to, unit), "utf8")).toBe(readFileSync(join(integration, h.kind, unit), "utf8"));
+  expect(readdirSync(h.to).sort()).toEqual([...all, `${name}.tmp`, `${other}.tmp`].sort());
 });
 
 test.each([

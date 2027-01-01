@@ -4,6 +4,7 @@
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 export class Refusal extends Error {}
 
@@ -148,11 +149,10 @@ function newer(installed: string, offered: string): boolean {
   return i >= 0 && a[i] > b[i];
 }
 function real(path: string): string | undefined { try { return realpathSync(path); } catch { return undefined; } }
-// What lies under the temporary name, a link too, is removed itself and the file is created anew: nothing is written
-// through a link.
+// The temporary file gets a name no other file has and is created, never opened: next to the launcher and the units
+// lie files of the user's, and none of them is removed or written through.
 export function atomic(path: string, text: string, mode: number): void {
-  const temporary = `${path}.tmp`;
-  rmSync(temporary, { force: true });
+  const temporary = `${path}.${randomUUID()}.tmp`;
   writeFileSync(temporary, text, { flag: "wx" });
   chmodSync(temporary, mode); // a mode given on writing is cut by umask
   renameSync(temporary, path);

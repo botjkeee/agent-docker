@@ -6,6 +6,7 @@
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { atomic } from "./release.ts";
 
 export type TimerContext = { home: string; release: string; releases: string; pending: string; platform: "linux" | "darwin"; env: Record<string, string | undefined>; uid: number };
@@ -112,9 +113,7 @@ function survey(c: TimerContext, kind: "systemd" | "launchd", to: string): Unit[
 function place(c: TimerContext, kind: "systemd" | "launchd", to: string, files: Unit[]): void {
   mkdirSync(to, { recursive: true });
   for (const file of files.filter(file => file.change === "created" || file.change === "updated")) {
-    // A link under the temporary name is removed itself, and the copy is created anew.
-    const temporary = `${file.path}.tmp`;
-    rmSync(temporary, { force: true });
+    const temporary = `${file.path}.${randomUUID()}.tmp`; // a name no file of the user's has
     copyFileSync(join(c.release, "integration", kind, file.name), temporary, constants.COPYFILE_EXCL);
     renameSync(temporary, file.path);
   }
