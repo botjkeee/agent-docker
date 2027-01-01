@@ -71,10 +71,14 @@ function ours(p: Paths, launcher: string): boolean {
   const runs = launchLine(`${p.current}/src/cli.ts`);
   return launcher.split("\n").some(line => runs.test(line.trim()));
 }
+export function launcherBun(path: string, running: string): string {
+  const lasting = path.split(":").filter(dir => !basename(dir).startsWith("bun-node-")).join(":"), found = Bun.which("bun", { PATH: lasting });
+  return found && real(found) === real(running) ? found : running;
+}
 // What this installer writes.
 function launcherOf(p: Paths, bun: string): string { return `#!/bin/sh\nexec '${bun}' '${p.current}/src/cli.ts' "$@"\n`; }
 
-export type Outcome = { action: "installed" | "updated" | "unchanged"; revision: string; version: string; previous?: string };
+export type Outcome = { action: "installed" | "updated" | "unchanged"; revision: string; version: string };
 // The caller holds the installation lock.
 export function install(p: Paths, s: Source, bun: string): Outcome {
   const before = inspect(p, s, bun), release = join(p.releases, s.revision), changed = before?.revision !== s.revision;
@@ -96,7 +100,7 @@ export function install(p: Paths, s: Source, bun: string): Outcome {
   if (recordedRevision(p.record) !== s.revision) {
     atomic(p.record, JSON.stringify({ revision: s.revision, version: s.version, release, ...(before && changed ? { previousRelease: before.release } : {}), installed: new Date().toISOString() }, null, 2) + "\n", 0o600);
   }
-  return { action: !before ? "installed" : changed ? "updated" : "unchanged", revision: s.revision, version: s.version, ...(before && changed ? { previous: before.revision } : {}) };
+  return { action: !before ? "installed" : changed ? "updated" : "unchanged", revision: s.revision, version: s.version };
 }
 
 // The tree is built next to its final name and renamed once it answers. What already lies under that name is never
@@ -128,7 +132,7 @@ function refuseLeases(p: Paths): void {
   for (const base of p.stateDirs) {
     const registries = children(base).filter(path => readable(path, () => statSync(path).isDirectory(), false));
     for (const file of [base, ...registries].flatMap(children).filter(path => path.endsWith(".json"))) {
-      const leases = readable(file, () => JSON.parse(readFileSync(file, "utf8")).leases, undefined);
+      const leases = readable(file, () => JSON.parse(readFileSync(file, "utf8")).leases, []);
       if (!Array.isArray(leases)) throw new Refusal(`unreadable state in ${file}; installation deferred`);
       if (leases.length) throw new Refusal(`active lease in ${file}; installation deferred`);
     }

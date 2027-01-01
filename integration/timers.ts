@@ -4,7 +4,7 @@
 // it will switch on into timers.pending, and only then places the files: a name waits there until its timer is on, so
 // the next run completes a run that was cut short at any point or whose command failed.
 import { accessSync, constants, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { atomic } from "./release.ts";
@@ -14,7 +14,7 @@ export type TimerContext = { home: string; release: string; releases: string; pe
 // Returns warnings; nothing here fails the installation.
 export function applyTimers(c: TimerContext): string[] {
   try {
-    const reason = c.platform === "linux" ? noSystemd(c) : ["launchctl", "docker"].filter(name => !program(c, name)).map(name => `${name} is not in PATH`)[0];
+    const reason = c.platform === "linux" ? noSystemd(c) : noLaunchd(c);
     return reason ? [skipped(c, reason)] : c.platform === "linux" ? systemd(c) : launchd(c);
   } catch (error: any) { return [skipped(c, error.message || String(error))]; }
 }
@@ -36,7 +36,8 @@ function noSystemd(c: TimerContext): string | undefined {
   const home = environment.find(line => line.startsWith("HOME="))?.slice("HOME=".length);
   if (home !== undefined && real(home) !== real(c.home)) return "systemd of the user works in another home directory";
   // The units go to ~/.config/systemd/user, and a manager with its own XDG_CONFIG_HOME reads them from there instead.
-  if (environment.some(line => line.startsWith("XDG_CONFIG_HOME=") && line !== `XDG_CONFIG_HOME=${c.home}/.config`)) return "systemd reads user units from another directory: XDG_CONFIG_HOME is set for it";
+  const config = environment.find(line => line.startsWith("XDG_CONFIG_HOME="))?.slice("XDG_CONFIG_HOME=".length);
+  if (config !== undefined && real(config) !== real(join(c.home, ".config"))) return "systemd reads user units from another directory: XDG_CONFIG_HOME is set for it";
   if (!program(c, "docker")) return "docker is not in PATH";
   // The units reach Docker through its socket, which lets in root, the docker group and whoever else may write to it.
   // The socket of a Docker that is not running may be missing, so the group is enough without it.
@@ -45,8 +46,16 @@ function noSystemd(c: TimerContext): string | undefined {
   const groups = program(c, "id") ? call(c, ["id", "-nG"]) : undefined;
   if (!groups || groups.failed || !groups.output.split(/\s+/).includes("docker")) return `the user may not write to ${socket} and is not in the docker group`;
 }
+function noLaunchd(c: TimerContext): string | undefined {
+  const missing = ["launchctl", "docker", "dscacheutil"].find(name => !program(c, name));
+  if (missing) return `${missing} is not in PATH`;
+  const account = call(c, ["dscacheutil", "-q", "user", "-a", "uid", String(c.uid)]).output.split("\n");
+  const home = account.find(line => line.startsWith("dir: "))?.slice("dir: ".length);
+  if (home === undefined) return "dscacheutil does not name the home directory of the user";
+  if (real(home) !== real(c.home)) return "launchd of the user works in another home directory";
+}
 function writable(path: string): boolean { try { accessSync(path, constants.W_OK); return true; } catch { return false; } }
-function real(path: string): string { try { return realpathSync(path); } catch { return path; } }
+function real(path: string): string { try { return realpathSync(path); } catch { return resolve(path); } }
 
 function systemd(c: TimerContext): string[] {
   const to = join(c.home, ".config/systemd/user"), files = survey(c, "systemd", to), wanted = due(c, files.filter(file => file.name.endsWith(".timer")));

@@ -18,6 +18,7 @@ function host(platform: "linux" | "darwin", scripts: Record<string, string | und
   for (const path of [home, bin, join(releases, ".staging-left")]) mkdirSync(path, { recursive: true });
   const imitations: Record<string, string | undefined> = { systemctl: "", launchctl: '[ "$1" != print ]', docker: "", id: "echo adm docker", ...scripts };
   for (const [name, script] of Object.entries(imitations)) if (script !== undefined) command(bin, name, `echo "${name} $*" >> '${journal}'\n${script}`);
+  if (!("dscacheutil" in scripts)) account(bin, home);
   const c: TimerContext = { home, release: release(releases, "new"), releases, pending: join(dir, "timers.pending"), platform, env: { PATH: bin, AGENT_DOCKER_SOCKET: join(dir, "docker.sock") }, uid: 501 };
   // Every call since the previous reading.
   function calls(): string[] {
@@ -27,6 +28,8 @@ function host(platform: "linux" | "darwin", scripts: Record<string, string | und
   }
   return { c, calls, bin, to: join(home, platform === "linux" ? ".config/systemd/user" : "Library/LaunchAgents"), kind: platform === "linux" ? "systemd" : "launchd" };
 }
+// What macOS knows of the user, whatever HOME is. It only answers, so it stays out of the journal.
+function account(bin: string, home: string): void { command(bin, "dscacheutil", `[ "$*" = "-q user -a uid 501" ] && printf '%s\\n' 'name: user' 'uid: 501' 'dir: ${home}' 'shell: /bin/zsh'`); }
 // The imitations have no PATH of their own, so their scripts use what sh has built in and "${0%/*}", the directory they lie in.
 function listed(c: TimerContext): unknown { return existsSync(c.pending) ? JSON.parse(readFileSync(c.pending, "utf8")) : "no file"; }
 // Writes down what timers.pending holds at every call that changes something.
@@ -445,6 +448,7 @@ test("Linux: letters and digits of any alphabet and the signs a shell passes as 
 
 test("macOS: whitespace and brackets in the home path are no obstacle", () => {
   const h = host("darwin"), c = { ...h.c, home: join(h.c.home, "my home(new)") };
+  account(h.bin, c.home);
   expect(applyTimers(c)).toEqual([]);
   expect(readdirSync(join(c.home, "Library/LaunchAgents")).sort()).toEqual(jobs.map(job => `${job}.plist`));
 });
@@ -523,7 +527,6 @@ test("Linux: root is let in by the socket of Docker whenever it appears, so the 
 const answering = '[ "$2" != show-environment ] || while IFS= read -r line; do printf "%s\\n" "$line"; done < "${0%/*}/environment"';
 test.each([
   ["another directory", () => "/elsewhere"],
-  ["the usual directory with a slash after it", (home: string) => `${home}/.config/`],
   ["a directory whose path only starts as the usual one", (home: string) => `${home}/.config-of-mine`],
 ])("Linux: timers are skipped when XDG_CONFIG_HOME of the user's systemd is %s", (_, value) => {
   const h = host("linux", { systemctl: answering });
@@ -559,9 +562,14 @@ test("Linux: a home directory the user's systemd names but that is not there is 
   expect(applyTimers(h.c)).toEqual(skipped(h.c, "systemd of the user works in another home directory"));
 });
 
-test("Linux: XDG_CONFIG_HOME of the user's systemd that is ~/.config is no obstacle, and neither is that name inside other lines", () => {
+test.each([
+  ["~/.config", (home: string) => `${home}/.config`],
+  ["~/.config with a slash after it, not there yet", (home: string) => `${home}/.config/`],
+  ["~/.config with a slash after it", (home: string) => { mkdirSync(join(home, ".config")); return `${home}/.config/`; }],
+  ["~/.config through a link to the home directory", (home: string) => { mkdirSync(join(home, ".config")); symlinkSync(home, `${home}-alias`); return `${home}-alias/.config`; }],
+])("Linux: XDG_CONFIG_HOME of the user's systemd that is %s is no obstacle, and neither is that name inside other lines", (_, value) => {
   const h = host("linux", { systemctl: answering });
-  writeFileSync(join(h.bin, "environment"), `MY_XDG_CONFIG_HOME=/elsewhere\nNOTE=$'see XDG_CONFIG_HOME=/elsewhere'\nXDG_CONFIG_HOME=${h.c.home}/.config\n`);
+  writeFileSync(join(h.bin, "environment"), `MY_XDG_CONFIG_HOME=/elsewhere\nNOTE=$'see XDG_CONFIG_HOME=/elsewhere'\nXDG_CONFIG_HOME=${value(h.c.home)}\n`);
   expect(applyTimers(h.c)).toEqual([]);
   expect(readdirSync(h.to).sort()).toEqual(units);
 });
@@ -638,11 +646,34 @@ test("macOS: an edited job stays, with a warning, and is not loaded", () => {
 test.each([
   ["launchctl is not in PATH", { launchctl: undefined }],
   ["docker is not in PATH", { docker: undefined }],
+  ["dscacheutil is not in PATH", { dscacheutil: undefined }],
 ])("macOS: timers are skipped when %s", (reason, scripts) => {
   const h = host("darwin", scripts);
   expect(applyTimers(h.c)).toEqual(skipped(h.c, reason));
   expect(readdirSync(h.c.home)).toEqual([]);
   expect(h.calls()).toEqual([]);
+});
+
+test.each([
+  ["works in another home directory, where the same names are other jobs", "echo 'dir: /Users/other'", "launchd of the user works in another home directory"],
+  ["has no account", "", "dscacheutil does not name the home directory of the user"],
+  ["has an account that cannot be read", "echo failed >&2; exit 1", "dscacheutil does not name the home directory of the user"],
+])("macOS: a loaded job is left alone when the user %s, whatever timers.pending names", (_, dscacheutil, reason) => {
+  const h = host("darwin", { launchctl: remembering }), names = jobs.map(job => `${job}.plist`);
+  applyTimers(h.c); h.calls();
+  writeFileSync(h.c.pending, JSON.stringify(names));
+  command(h.bin, "dscacheutil", dscacheutil);
+  expect(applyTimers(h.c)).toEqual(skipped(h.c, reason));
+  expect(h.calls()).toEqual([]);
+  expect(listed(h.c)).toEqual(names);
+  for (const job of jobs) expect(existsSync(join(h.bin, `loaded-${job}`))).toBe(true);
+});
+
+test("macOS: a link to the home directory of the user is that home directory", () => {
+  const h = host("darwin"), alias = `${h.c.home}-alias`;
+  symlinkSync(h.c.home, alias);
+  expect(applyTimers({ ...h.c, home: alias })).toEqual([]);
+  expect(readdirSync(h.to).sort()).toEqual(jobs.map(job => `${job}.plist`));
 });
 
 test("macOS: a failing launchctl is a warning with the command and what it said", () => {

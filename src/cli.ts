@@ -80,7 +80,7 @@ async function main(): Promise<number> {
   if (action === "help" || action === "--help") {
     console.log("agent-docker run [ENV] -f compose.yaml [--disposable-volumes] -- COMMAND...\nagent-docker run ENV --reuse -- COMMAND...\nagent-docker hold ENV -f compose.yaml --reason REASON\nagent-docker release ENV --lease TOKEN\nagent-docker status [ENV] [--json]\nagent-docker port ENV SERVICE PORT\nagent-docker gc [ENV] [--apply] [--json]\nagent-docker cache-gc [--apply]\nagent-docker --version"); return 0;
   }
-  if (action === "version" || action === "--version") { console.log(versionLine()); return 0; }
+  if (action === "--version") { console.log(versionLine()); return 0; }
   if (!["linux", "darwin"].includes(process.platform)) throw new Error("agent-docker requires Linux or macOS");
   if (action === "run") {
     // macOS has no setsid command; detached makes the child call setsid(2), and _run verifies it.

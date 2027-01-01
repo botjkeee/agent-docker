@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { command } from "./fake-macos.ts";
-import { inspect, install, paths, source } from "../integration/release.ts";
+import { inspect, install, launcherBun, paths, source } from "../integration/release.ts";
 
 // Every installer runs as a process of its own, in an empty HOME and with a PATH that holds only git, tar and the lock
 // command: the real systemctl, launchctl and docker are out of reach.
@@ -253,6 +253,15 @@ test.each([
     expect(p.status).toBe(1);
     expect(realpathSync(l.current)).toBe(join(l.releases, revision(1)));
   } finally { if (lstatSync(unreadable).isDirectory()) chmodSync(unreadable, 0o700); } // or the cleanup cannot remove it
+});
+
+test("a state file that is gone by the time it is read holds no lease", () => {
+  const home = installed("1.1.0", 1), registry = join(home, ".local/state/agent-docker/0123456789abcdef0123");
+  mkdirSync(registry, { recursive: true });
+  symlinkSync(join(registry, "gone"), join(registry, "feature.json")); // listed, and not there when it is opened
+  const p = installer(tree("1.2.0"), home, ["--revision", revision(2)]);
+  expect(p.stderr).toBe("");
+  expect(outcome(p)).toBe(`updated ${revision(2)} (1.2.0)`);
 });
 
 test("state directories that are not there are passed by", () => {
@@ -582,6 +591,37 @@ test("a clone installs its HEAD", () => {
   expect(outcome(installer(dir, home, ["--revision", head]))).toBe(`unchanged ${head} (1.1.0)`);
 });
 
+test("the launcher starts bun by its path in PATH when that is the bun that runs the installer, and the next run leaves it", () => {
+  const home = directory("home"), l = layout(home), stable = directory("stable"), source = tree("1.1.0"), args = ["--revision", revision(1)];
+  const written = (bun: string) => `#!/bin/sh\nexec '${bun}' '${l.current}/src/cli.ts' "$@"\n`;
+  symlinkSync(process.execPath, join(stable, "bun"));
+  const env = { PATH: `${stable}:${bin}` };
+  expect(outcome(installer(source, home, args, env))).toBe(`installed ${revision(1)} (1.1.0)`);
+  expect(readFileSync(l.launcher, "utf8")).toBe(written(join(stable, "bun")));
+  const { ino } = statSync(l.launcher);
+  expect(outcome(installer(source, home, args, env))).toBe(`unchanged ${revision(1)} (1.1.0)`);
+  expect(statSync(l.launcher).ino).toBe(ino);
+  expect(answer(home)).toBe(`agent-docker 1.1.0 (${revision(1)})\n`);
+});
+
+test.each([
+  ["is another program", (dir: string) => command(dir, "bun", "exit 1")],
+  ["is a link to nothing", (dir: string) => symlinkSync(join(dir, "gone"), join(dir, "bun"))],
+  ["is not there", () => {}],
+])("the launcher starts the very bun that runs the installer when bun in PATH %s", (_, create) => {
+  const dir = directory("path");
+  create(dir);
+  expect(launcherBun(`${dir}:${bin}`, process.execPath)).toBe(process.execPath);
+});
+
+test("the temporary directory bun --bun run puts first in PATH is no place to start bun from", () => {
+  const temporary = join(directory("tmp"), "bun-node-744846f84"), stable = directory("stable");
+  mkdirSync(temporary);
+  for (const dir of [temporary, stable]) symlinkSync(process.execPath, join(dir, "bun"));
+  expect(launcherBun(`${temporary}:${stable}`, process.execPath)).toBe(join(stable, "bun"));
+  expect(launcherBun(temporary, process.execPath)).toBe(process.execPath);
+});
+
 // The next run knows a launcher of its own by the name of the program it starts.
 const refusedName = /and a launcher is taken for this installer's only while it starts a program named bun or bun\.exe; run the installer with such a bun$/;
 test.each(["/opt/bun-1.4.2", "/opt/tools/bunx", "/opt/bun.exe.old", "/opt/bun/node"])("a bun that runs under another name (%s) is refused before the first change: its launcher would not be known by the next run", bun => {
@@ -673,7 +713,7 @@ test("a .revision of the source that is a link is neither copied into the releas
   expect(readFileSync(join(l.releases, r, ".revision"), "utf8")).toBe(r + "\n");
 });
 
-test("install says what it did and which revision it replaced", () => {
+test("install says what it did", () => {
   const home = directory("home"), state = join(home, ".local/state/agent-docker"), p = paths(home, { AGENT_DOCKER_STATE_DIR: join(home, "elsewhere") });
   expect(p).toEqual({ ...layout(home), stateDirs: [state, join(home, "elsewhere")] });
   expect(paths(home, { AGENT_DOCKER_STATE_DIR: state + "/" }).stateDirs).toEqual([state]);
@@ -681,7 +721,7 @@ test("install says what it did and which revision it replaced", () => {
   const archive = tree("1.1.0");
   expect(source(archive, revision(1))).toEqual({ dir: archive, revision: revision(1), version: "1.1.0", kind: "archive" });
   expect(install(p, source(archive, revision(1)), process.execPath)).toStrictEqual({ action: "installed", revision: revision(1), version: "1.1.0" });
-  expect(install(p, source(tree("1.2.0"), revision(2)), process.execPath)).toStrictEqual({ action: "updated", revision: revision(2), version: "1.2.0", previous: revision(1) });
+  expect(install(p, source(tree("1.2.0"), revision(2)), process.execPath)).toStrictEqual({ action: "updated", revision: revision(2), version: "1.2.0" });
   const release = join(p.releases, revision(2));
   expect(source(release, undefined)).toEqual({ dir: release, revision: revision(2), version: "1.2.0", kind: "release" });
   expect(install(p, source(release, undefined), process.execPath)).toStrictEqual({ action: "unchanged", revision: revision(2), version: "1.2.0" });
@@ -726,6 +766,7 @@ test("what the timers report is printed as warning lines and does not fail the i
 test("the timers are set up by the first run and brought back by the installer of the installed release", () => {
   const home = directory("home"), l = layout(home), imitations = directory("imitations"), journal = join(imitations, "journal");
   for (const name of ["systemctl", "launchctl", "docker", "id"]) command(imitations, name, `echo "${name} $*" >> '${journal}'\n${name === "id" ? "echo docker" : ""}`);
+  command(imitations, "dscacheutil", `echo "dir: ${home}"`);
   const env = { PATH: `${imitations}:${bin}`, AGENT_DOCKER_SOCKET: join(imitations, "docker.sock") };
   const to = join(home, lockf ? "Library/LaunchAgents" : ".config/systemd/user"), files = readdirSync(join(repo, "integration", lockf ? "launchd" : "systemd")).sort();
   const timer = files.find(name => !name.endsWith(".service"))!, switching = lockf ? `launchctl bootstrap gui/${process.getuid!()} ${join(to, timer)}` : `systemctl --user enable --now ${timer}`;
@@ -742,6 +783,7 @@ test("a timer that could not be switched on is written down next to install.json
   const home = directory("home"), l = layout(home), imitations = directory("imitations"), journal = join(imitations, "journal"), broken = join(imitations, "broken");
   const refusing = `case "$1 $2" in "bootstrap "*|"--user enable") [ ! -e '${broken}' ];; "print "*) exit 113;; esac`;
   for (const name of ["systemctl", "launchctl", "docker", "id"]) command(imitations, name, `echo "${name} $*" >> '${journal}'\n${name === "id" ? "echo docker" : name.endsWith("ctl") ? refusing : ""}`);
+  command(imitations, "dscacheutil", `echo "dir: ${home}"`);
   const env = { PATH: `${imitations}:${bin}`, AGENT_DOCKER_SOCKET: join(imitations, "docker.sock") };
   const files = readdirSync(join(repo, "integration", lockf ? "launchd" : "systemd")).sort(), switching = lockf ? "launchctl bootstrap" : "systemctl --user enable --now";
   writeFileSync(broken, "");
@@ -758,6 +800,7 @@ test("a timer that could not be switched on is written down next to install.json
 test("an error while the timers are set up is a warning and does not fail the installation", () => {
   const home = directory("home"), imitations = directory("imitations");
   for (const name of ["systemctl", "launchctl", "docker", "id"]) command(imitations, name, name === "id" ? "echo docker" : "");
+  command(imitations, "dscacheutil", `echo "dir: ${home}"`);
   writeFileSync(join(home, lockf ? "Library" : ".config"), "");
   const p = installer(tree("1.1.0"), home, ["--revision", revision(1)], { PATH: `${imitations}:${bin}`, AGENT_DOCKER_SOCKET: join(imitations, "docker.sock") });
   expect(p.stdout).toStartWith(`installed ${revision(1)} (1.1.0)\nwarning: cleanup timers were not set up (E`);

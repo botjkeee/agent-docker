@@ -25,10 +25,10 @@ test.each([["missing", undefined], ["garbage", "main\n"], ["short", revision.sli
   expect(versionLine(tree(name, recorded))).toBe("agent-docker 1.2.3 (unknown)");
 });
 
-test.each(["--version", "version"])("%s answers without Docker", argument => {
-  const empty = join(root, `bin-${argument}`);
+test("--version answers without Docker", () => {
+  const empty = join(root, "bin");
   mkdirSync(empty);
-  const p = spawnSync(process.execPath, [cli, argument], { env: { PATH: empty }, encoding: "utf8" });
+  const p = spawnSync(process.execPath, [cli, "--version"], { env: { PATH: empty }, encoding: "utf8" });
   expect(p.stderr).toBe("");
   expect(p.stdout).toMatch(/^agent-docker \d+\.\d+\.\d+ \((?:[0-9a-f]{40}|unknown)\)\n$/);
   expect(p.status).toBe(0);
