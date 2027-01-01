@@ -52,6 +52,8 @@ function skipped(c: TimerContext, reason: string): string[] {
   return [`cleanup timers were not set up (${reason}); run "agent-docker gc --apply" by hand, and "bun ${c.home}/.local/share/agent-docker/current/scripts/install.ts" to set them up later`];
 }
 const probes = ["systemctl --user show-environment", "id -nG"];
+// What a run that gets as far as the units calls whatever it finds.
+const always = [...probes, "systemctl --user daemon-reload"];
 
 test("Linux: the first run copies the units and enables both timers", () => {
   const h = host("linux");
@@ -65,7 +67,7 @@ test("Linux: the next run changes nothing, so a timer the user disabled stays di
   const h = host("linux");
   applyTimers(h.c); h.calls();
   expect(applyTimers(h.c)).toEqual([]);
-  expect(h.calls()).toEqual(probes);
+  expect(h.calls()).toEqual(always);
   expect(readdirSync(h.to).sort()).toEqual(units);
 });
 
@@ -130,7 +132,7 @@ test("Linux: an edited file stays, with a warning, and only the timer created no
   expect(readFileSync(edited, "utf8")).toBe("[Timer]\nOnCalendar=weekly\n");
   expect(h.calls()).toEqual([...probes, "systemctl --user daemon-reload", "systemctl --user enable --now agent-docker-cache-gc.timer"]);
   expect(applyTimers(h.c)).toEqual([`${edited} was edited and is left as is`]);
-  expect(h.calls()).toEqual(probes);
+  expect(h.calls()).toEqual(always);
 });
 
 test.each([
@@ -155,7 +157,7 @@ test("Linux: a timer named in timers.pending is enabled though its file is in pl
   expect(h.calls()).toEqual([...probes, "systemctl --user daemon-reload", `systemctl --user enable --now ${units[3]}`]);
   expect(listed(h.c)).toBe("no file");
   expect(applyTimers(h.c)).toEqual([]);
-  expect(h.calls()).toEqual(probes);
+  expect(h.calls()).toEqual(always);
 });
 
 test("Linux: a timer that could not be enabled stays in timers.pending until a run enables it", () => {
@@ -186,7 +188,7 @@ test("Linux: an edited timer is not enabled even when timers.pending names it", 
   writeFileSync(edited, "[Timer]\nOnCalendar=weekly\n");
   writeFileSync(h.c.pending, JSON.stringify([units[3]]));
   expect(applyTimers(h.c)).toEqual([`${edited} was edited and is left as is`]);
-  expect(h.calls()).toEqual(probes);
+  expect(h.calls()).toEqual(always);
   expect(listed(h.c)).toBe("no file");
 });
 
@@ -195,7 +197,7 @@ test.each(["{", '{"0":"agent-docker-gc.timer"}'])("Linux: timers.pending that is
   applyTimers(h.c); h.calls();
   writeFileSync(h.c.pending, text);
   expect(applyTimers(h.c)).toEqual([]);
-  expect(h.calls()).toEqual(probes);
+  expect(h.calls()).toEqual(always);
   expect(listed(h.c)).toBe("no file");
 });
 
@@ -270,6 +272,15 @@ test("Linux: a failing systemctl is a warning with the command and what it said"
     '"systemctl --user enable --now agent-docker-gc.timer" failed: Failed to enable unit: access denied',
   ]);
   expect(readdirSync(h.to).sort()).toEqual(units);
+});
+
+test("Linux: a daemon-reload that failed is repeated by the next run though every file is the same", () => {
+  const h = host("linux", { systemctl: '[ "$2" != daemon-reload ] || [ ! -e "${0%/*}/broken" ] || { echo busy >&2; exit 1; }' });
+  writeFileSync(join(h.bin, "broken"), "");
+  expect(applyTimers(h.c)).toEqual(['"systemctl --user daemon-reload" failed: busy']);
+  rmSync(join(h.bin, "broken")); h.calls();
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(h.calls()).toEqual(always);
 });
 
 test("macOS: the first run copies the jobs and loads them", () => {

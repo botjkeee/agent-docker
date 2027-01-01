@@ -36,7 +36,8 @@ function noSystemd(c: TimerContext): string | undefined {
 function systemd(c: TimerContext): string[] {
   const files = place(c, "systemd", join(c.home, ".config/systemd/user")), timers = due(c, files.filter(file => file.name.endsWith(".timer")));
   setPending(c, timers.map(file => file.name));
-  const reload = timers.length || files.some(file => file.change === "created" || file.change === "updated") ? failure(c, ["systemctl", "--user", "daemon-reload"]) : [];
+  // On every run: one that failed after updated units would never be repeated by a run that finds the files the same.
+  const reload = failure(c, ["systemctl", "--user", "daemon-reload"]);
   return [...edited(files), ...reload, ...timers.flatMap(file => switchOn(c, file, [["systemctl", "--user", "enable", "--now", file.name]]))];
 }
 
