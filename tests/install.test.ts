@@ -416,13 +416,14 @@ test.each([
 ])("a launcher of another form that %s is refused, and nothing is written over it", (_, text, said) => {
   const home = installed("1.1.0", 1), l = layout(home), r = revision(2), record = readFileSync(l.record, "utf8");
   writeFileSync(l.launcher, text(l));
-  for (const action of ["updated", "unchanged"]) { // the link is switched by the first run; the second one finds it switched
+  expect(realpathSync(l.current)).toBe(join(l.releases, revision(1)));
+  for (let run = 0; run < 2; run++) { // the link is switched by the first run; the second one finds it switched
     const p = installer(tree("1.2.0"), home, ["--revision", r]);
     expect(p.status).toBe(1);
     expect(p.stdout).toBe("");
     expect(p.stderr).toStartWith(`${l.launcher} does not run the installed release (${said(l)}`);
     expect(p.stderr).toEndWith(`instead of "agent-docker 1.2.0 (${r})"); fix or remove it and re-run\n`);
-    expect([readFileSync(l.launcher, "utf8"), readFileSync(l.record, "utf8"), action]).toEqual([text(l), record, action]);
+    expect([readFileSync(l.launcher, "utf8"), readFileSync(l.record, "utf8"), realpathSync(l.current)]).toEqual([text(l), record, join(l.releases, r)]);
   }
   rmSync(l.launcher);
   expect(outcome(installer(tree("1.2.0"), home, ["--revision", r]))).toBe(`unchanged ${r} (1.2.0)`);
@@ -565,12 +566,14 @@ test("the timers are set up by the first run and brought back by the installer o
   for (const name of ["systemctl", "launchctl", "docker", "id", "sg"]) command(imitations, name, `echo "${name} $*" >> '${journal}'\n${name === "id" ? "echo docker" : ""}`);
   const env = { PATH: `${imitations}:${bin}`, AGENT_DOCKER_SG: join(imitations, "sg") };
   const to = join(home, lockf ? "Library/LaunchAgents" : ".config/systemd/user"), files = readdirSync(join(repo, "integration", lockf ? "launchd" : "systemd")).sort();
+  const timer = files.find(name => !name.endsWith(".service"))!, switching = lockf ? `launchctl bootstrap gui/${process.getuid!()} ${join(to, timer)}` : `systemctl --user enable --now ${timer}`;
   expect(installer(tree("1.1.0"), home, ["--revision", revision(1)], env).stdout).toBe(`installed ${revision(1)} (1.1.0)\n`);
   expect(readdirSync(to).sort()).toEqual(files);
-  expect(readFileSync(journal, "utf8")).toContain(lockf ? `launchctl bootstrap gui/${process.getuid!()} ${join(to, files[0])}` : "systemctl --user enable --now agent-docker-gc.timer");
-  rmSync(join(to, files[0]));
+  expect(readFileSync(journal, "utf8").split("\n")).toContain(switching);
+  rmSync(join(to, timer)); rmSync(journal);
   expect(installer(l.current, home, [], env).stdout).toBe(`unchanged ${revision(1)} (1.1.0)\n`);
   expect(readdirSync(to).sort()).toEqual(files);
+  expect(readFileSync(journal, "utf8").split("\n")).toContain(switching);
 });
 
 test("a timer that could not be switched on is written down next to install.json and switched on by the next run", () => {
