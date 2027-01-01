@@ -199,16 +199,22 @@ test.each(["{", '{"0":"agent-docker-gc.timer"}'])("Linux: timers.pending that is
   expect(listed(h.c)).toBe("no file");
 });
 
-test.each(["my home", "my\thome"])("Linux: timers are skipped when the home path has whitespace (%j)", name => {
+test.each(["my home", "my\thome", "two\nlines", "home(new)", "it's", 'a"b', "a`b", "a$b", "a\\b", "a;b", "a&b", "a|b", "a<b", "a>b", "a*b", "a?b", "a[b", "a{b", "a~b", "a#b", "a!b", "a№b"])("Linux: timers are skipped when the home path has a sign a shell may read its own way (%j)", name => {
   const h = host("linux"), c = { ...h.c, home: join(h.c.home, name) };
   mkdirSync(c.home);
-  expect(applyTimers(c)).toEqual(skipped(c, "the units cannot pass a home path with whitespace to sg"));
+  expect(applyTimers(c)).toEqual(skipped(c, "the units cannot pass this home path to sg"));
   expect(readdirSync(c.home)).toEqual([]);
   expect(h.calls()).toEqual([]);
 });
 
-test("macOS: whitespace in the home path is no obstacle", () => {
-  const h = host("darwin"), c = { ...h.c, home: join(h.c.home, "my home") };
+test("Linux: letters and digits of any alphabet and the signs a shell passes as they are make a home path the units can use", () => {
+  const h = host("linux"), c = { ...h.c, home: join(h.c.home, "Мой.дом_家-1+2,3:4=5@6%7٣") };
+  expect(applyTimers(c)).toEqual([]);
+  expect(readdirSync(join(c.home, ".config/systemd/user")).sort()).toEqual(units);
+});
+
+test("macOS: whitespace and brackets in the home path are no obstacle", () => {
+  const h = host("darwin"), c = { ...h.c, home: join(h.c.home, "my home(new)") };
   expect(applyTimers(c)).toEqual([]);
   expect(readdirSync(join(c.home, "Library/LaunchAgents")).sort()).toEqual(jobs.map(job => `${job}.plist`));
 });

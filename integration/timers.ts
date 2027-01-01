@@ -21,9 +21,10 @@ function skipped(c: TimerContext, reason: string): string {
 }
 
 function noSystemd(c: TimerContext): string | undefined {
-  // The units call sg by this path, and sg hands "%h/.local/bin/agent-docker …" to a shell as one line.
+  // The units call sg by this path, and sg hands "%h/.local/bin/agent-docker …" to a shell as one line: only a home
+  // path of letters, digits and the signs no shell reads its own way arrives there as it is.
   const sg = c.env.AGENT_DOCKER_SG ?? "/usr/bin/sg";
-  if (/\s/.test(c.home)) return "the units cannot pass a home path with whitespace to sg";
+  if (/[^\p{L}\p{N}\/._+,:=@%-]/u.test(c.home)) return "the units cannot pass this home path to sg";
   if (!program(c, "systemctl")) return "systemctl is not in PATH";
   if (call(c, ["systemctl", "--user", "show-environment"]).failed) return "systemctl --user does not answer";
   if (!program(c, "docker")) return "docker is not in PATH";
