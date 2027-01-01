@@ -240,10 +240,15 @@ test("state directories that are not there are passed by", () => {
   expect(outcome(installer(tree("1.2.0"), home, ["--revision", revision(2)], { AGENT_DOCKER_STATE_DIR: join(home, "nowhere") }))).toBe(`updated ${revision(2)} (1.2.0)`);
 });
 
-test("the first installation does not look for leases", () => {
-  const home = directory("home");
-  lease(join(home, ".local/state/agent-docker"));
-  expect(outcome(installer(tree("1.1.0"), home, ["--revision", revision(1)]))).toBe(`installed ${revision(1)} (1.1.0)`);
+test("a lease defers the first installation too: the state may be of a program installed another way", () => {
+  const home = directory("home"), l = layout(home), dir = tree("1.1.0"), file = lease(join(home, ".local/state/agent-docker"));
+  const p = installer(dir, home, ["--revision", revision(1)]);
+  expect(p.status).toBe(1);
+  expect(p.stderr).toBe(`active lease in ${file}; installation deferred\n`);
+  expect(p.stdout).toBe("");
+  expect(existsSync(l.current) || existsSync(l.launcher) || existsSync(l.record)).toBe(false);
+  rmSync(file);
+  expect(outcome(installer(dir, home, ["--revision", revision(1)]))).toBe(`installed ${revision(1)} (1.1.0)`);
 });
 
 test.each([

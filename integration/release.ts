@@ -65,7 +65,7 @@ export function install(p: Paths, s: Source, bun: string): Outcome {
   const before = inspect(p, s, bun), release = join(p.releases, s.revision), changed = before?.revision !== s.revision;
   if (changed) {
     publish(p, s, bun, release);
-    if (before) refuseLeases(p);
+    refuseLeases(p);
     const next = `${p.current}.next`;
     rmSync(next, { force: true }); // left by an interrupted run
     symlinkSync(release, next);
@@ -106,7 +106,8 @@ function publish(p: Paths, s: Source, bun: string, release: string): void {
   } finally { rmSync(staging, { recursive: true, force: true }); }
 }
 
-// The state format may differ between versions, so the program is not replaced under an environment in use.
+// The state format may differ between versions, so the program is not replaced under an environment in use; the first
+// installation looks too, for the state may be of a program installed another way.
 // A registry is a directory in a state directory, a link to one too. Only what is not there is passed by.
 function refuseLeases(p: Paths): void {
   for (const base of p.stateDirs) {
