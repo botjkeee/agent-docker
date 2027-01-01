@@ -486,6 +486,18 @@ test("a clone is archived at the revision it was read at, wherever HEAD has move
   expect(readdirSync(join(p.releases, head, "src")).sort()).toEqual(readdirSync(join(repo, "src")).sort());
 });
 
+test("a .revision the archive of a clone brings along fails the installation and is not written through", () => {
+  const home = directory("home"), l = layout(home), dir = tree("1.1.0"), outside = join(directory("elsewhere"), "revision");
+  writeFileSync(outside, "kept");
+  symlinkSync(outside, join(dir, ".revision"));
+  git(dir, "init", "--quiet"); git(dir, "add", "--all"); git(dir, "commit", "--quiet", "--message", "release");
+  const p = installer(dir, home);
+  expect(p.status).toBe(1);
+  expect(p.stderr).toContain("EEXIST");
+  expect(readFileSync(outside, "utf8")).toBe("kept");
+  expect(readdirSync(l.releases)).toEqual([]);
+});
+
 test("a clone refuses a revision other than its HEAD", () => {
   const home = directory("home"), { dir, head } = clone();
   const p = installer(dir, home, ["--revision", revision(1)]);
@@ -519,6 +531,16 @@ test("a copy of a release installs into an empty home", () => {
   cpSync(join(layout(installed("1.1.0", 1)).releases, r), copy, { recursive: true });
   expect(outcome(installer(copy, home))).toBe(`installed ${r} (1.1.0)`);
   expect(answer(home)).toBe(`agent-docker 1.1.0 (${r})\n`);
+});
+
+test("a .revision of the source that is a link is neither copied into the release nor written through", () => {
+  const home = directory("home"), l = layout(home), r = revision(1), dir = tree("1.1.0"), outside = join(directory("elsewhere"), "revision");
+  writeFileSync(outside, r); // without the line break the installer ends its own with
+  symlinkSync(outside, join(dir, ".revision"));
+  expect(outcome(installer(dir, home))).toBe(`installed ${r} (1.1.0)`);
+  expect(readFileSync(outside, "utf8")).toBe(r);
+  expect(lstatSync(join(l.releases, r, ".revision")).isFile()).toBe(true);
+  expect(readFileSync(join(l.releases, r, ".revision"), "utf8")).toBe(r + "\n");
 });
 
 test("install says what it did and which revision it replaced", () => {

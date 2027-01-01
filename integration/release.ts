@@ -87,8 +87,8 @@ function publish(p: Paths, s: Source, bun: string, release: string): void {
   mkdirSync(staging, { mode: 0o700 });
   try {
     if (s.kind === "clone") run("tar", ["-x", "-C", staging], run("git", ["-C", s.dir, "archive", s.revision]));
-    else cpSync(s.dir, staging, { recursive: true, filter: path => ![".git", "node_modules"].includes(basename(path)) });
-    writeFileSync(join(staging, ".revision"), s.revision + "\n");
+    else cpSync(s.dir, staging, { recursive: true, filter: path => ![".git", "node_modules", ".revision"].includes(basename(path)) });
+    writeFileSync(join(staging, ".revision"), s.revision + "\n", { flag: "wx" }); // never through a link the tree brought along
     const answer = run(bun, [join(staging, "src/cli.ts"), "--version"]).toString().trim();
     if (answer !== expected) throw new Error(`the new release answers "${answer}" instead of "${expected}"`);
     renameSync(staging, release);
