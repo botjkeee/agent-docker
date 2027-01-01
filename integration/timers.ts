@@ -79,8 +79,11 @@ function due(c: TimerContext, files: Unit[]): Unit[] {
   const names = pending(c);
   return files.filter(file => file.change === "created" || (file.change !== "edited" && names.includes(file.name)));
 }
+// Only a missing file and one that holds no list name nothing. A file that cannot be read may name timers that wait:
+// taken for empty, it would be removed with them.
 function pending(c: TimerContext): string[] {
-  try { const names: unknown = JSON.parse(readFileSync(c.pending, "utf8")); return Array.isArray(names) ? names : []; } catch { return []; }
+  try { const names: unknown = JSON.parse(readFileSync(c.pending, "utf8")); return Array.isArray(names) ? names : []; }
+  catch (error: any) { if (error.code === "ENOENT" || error instanceof SyntaxError) return []; throw error; }
 }
 // Written before the first file is placed: if that fails, the run has changed nothing and the next one starts over.
 function setPending(c: TimerContext, names: string[]): void {

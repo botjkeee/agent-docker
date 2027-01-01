@@ -290,6 +290,38 @@ test.each(["{", '{"0":"agent-docker-gc.timer"}'])("Linux: timers.pending that is
   expect(listed(h.c)).toBe("no file");
 });
 
+// Root reads a file whatever its mode is.
+test.each(process.getuid!() === 0 ? [] : ["linux", "darwin"] as const)("%s: timers.pending that may not be read is an error of the timers, and its names wait for a run that can read it", platform => {
+  const h = host(platform), names = platform === "linux" ? [units[1], units[3]] : jobs.map(job => `${job}.plist`);
+  applyTimers(h.c);
+  rmSync(join(h.to, names[0])); h.calls();
+  writeFileSync(h.c.pending, JSON.stringify(names));
+  chmodSync(h.c.pending, 0);
+  const warnings = applyTimers(h.c), [before, after] = skipped(h.c, "\n")[0].split("\n");
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toStartWith(`${before}EACCES`);
+  expect(warnings[0]).toEndWith(after);
+  expect(existsSync(join(h.to, names[0]))).toBe(false);
+  expect(h.calls()).toEqual(platform === "linux" ? probes : []);
+  chmodSync(h.c.pending, 0o600);
+  expect(listed(h.c)).toEqual(names);
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(h.calls().filter(call => /enable|bootstrap/.test(call))).toEqual(names.map(name => platform === "linux" ? `systemctl --user enable --now ${name}` : `launchctl bootstrap gui/501 ${join(h.to, name)}`));
+  expect(listed(h.c)).toBe("no file");
+});
+
+test.each(["linux", "darwin"] as const)("%s: timers.pending that is a link that cannot be followed is an error of the timers: nothing is placed or switched on, and it stays", platform => {
+  const h = host(platform);
+  symlinkSync("timers.pending", h.c.pending);
+  const warnings = applyTimers(h.c), [before, after] = skipped(h.c, "\n")[0].split("\n");
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toStartWith(`${before}ELOOP`);
+  expect(warnings[0]).toEndWith(after);
+  expect(readdirSync(h.c.home)).toEqual([]);
+  expect(h.calls()).toEqual(platform === "linux" ? probes : []);
+  expect(readlinkSync(h.c.pending)).toBe("timers.pending");
+});
+
 test.each(["my home", "my\thome", "two\nlines", "home(new)", "it's", 'a"b', "a`b", "a$b", "a\\b", "a;b", "a&b", "a|b", "a<b", "a>b", "a*b", "a?b", "a[b", "a{b", "a~b", "a#b", "a!b", "a№b"])("Linux: timers are skipped when the home path has a sign a shell may read its own way (%j)", name => {
   const h = host("linux"), c = { ...h.c, home: join(h.c.home, name) };
   mkdirSync(c.home);
