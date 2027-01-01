@@ -64,34 +64,41 @@ export function manifests(r: Registry): Manifest[] {
 function processStat(pid: string) {
   const text = readFileSync(`/proc/${pid}/stat`, "utf8");
   const fields = text.slice(text.lastIndexOf(")") + 2).split(" ");
-  return { state: fields[0], session: Number(fields[3]), start: fields[19] };
+  return { pid: Number(pid), name: text.slice(text.indexOf("(") + 1, text.lastIndexOf(")")), state: fields[0], session: Number(fields[3]), start: fields[19] };
 }
-// PROC_PID_INIT_INO: the kernel's fixed inode of the initial PID namespace. Session IDs recorded
-// inside another namespace are invisible to the host GC, which would stop a live consumer.
-// macOS has no PID namespaces.
-export function initialPidNamespace(): boolean { return process.platform === "darwin" || readlinkSync("/proc/self/ns/pid") === "pid:[4026531836]"; }
+function processes() {
+  return readdirSync("/proc").filter(p => /^\d+$/.test(p)).flatMap(pid => {
+    try { return [processStat(pid)]; } catch (error: any) { if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error; return []; }
+  });
+}
+// Session IDs recorded inside a sandbox are invisible to GC outside it, which would stop a live consumer. So everything
+// runs in the PID namespace of the Docker daemon: the initial one, or that of a system container (Incus, LXC) that runs
+// Docker itself. macOS has no PID namespaces.
+export function dockerPidNamespace(): boolean { return process.platform === "darwin" || initialPidNamespace() || dockerdVisible(); }
+// PROC_PID_INIT_INO: the kernel's fixed inode of the initial PID namespace.
+function initialPidNamespace(): boolean { return readlinkSync("/proc/self/ns/pid") === "pid:[4026531836]"; }
+function dockerdVisible(): boolean {
+  // A sandbox may keep /proc of the outer namespace, where this process has another PID.
+  return readlinkSync("/proc/self") === String(process.pid) && processes().some(p => p.name === "dockerd");
+}
+// Restarting a system container reuses PIDs but keeps boot_id, so the start of its init tells the runs apart.
+function boot(): string {
+  const id = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+  return initialPidNamespace() ? id : hash(`${id} ${processStat("1").start}`).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12}).*$/, "$1-$2-$3-$4-$5");
+}
 export function sessionIdentity(): NonNullable<Lease["session"]> {
   if (process.platform === "darwin") return macos.sessionIdentity();
-  if (!initialPidNamespace()) throw new Error("run must execute in the host PID namespace; a sandboxed consumer cannot be protected by GC");
+  if (!dockerPidNamespace()) throw new Error("run must execute in the PID namespace of the Docker daemon; a sandboxed consumer cannot be protected by GC");
   const self = processStat(String(process.pid));
   if (self.session !== process.pid) throw new Error("run must execute in its own Linux process session");
-  return { id: self.session, start: self.start, boot: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() };
+  return { id: self.session, start: self.start, boot: boot() };
 }
-function sessionProcesses(id: number) {
-  const found: { pid: number; state: string; start: string }[] = [];
-  for (const pid of readdirSync("/proc").filter(p => /^\d+$/.test(p))) {
-    try {
-      const p = processStat(pid);
-      if (p.session === id) found.push({ pid: Number(pid), state: p.state, start: p.start });
-    } catch (error: any) { if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error; }
-  }
-  return found;
-}
+function sessionProcesses(id: number) { return processes().filter(p => p.session === id); }
 export function alive(lease: Lease): boolean {
   if (lease.reason) return true;
   const session = lease.session!;
   if (process.platform === "darwin") return macos.sessionAlive(session);
-  if (readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() !== session.boot) return false;
+  if (boot() !== session.boot) return false;
   return sessionProcesses(session.id).some(p => p.state !== "Z" && p.state !== "X" && BigInt(p.start) >= BigInt(session.start));
 }
 export function sessionMembers(): number[] {

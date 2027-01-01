@@ -302,6 +302,20 @@ test("GC retains a killed controller's living child and reclaims after child exi
   expect(ownedContainers(f.name)).toHaveLength(0);
 }, 120_000);
 
+const sandbox = ["--dev-bind", "/", "/", "--unshare-pid", "--proc", "/proc"];
+test.skipIf(mac || !!process.env.FAKE_MACOS || spawnSync("bwrap", [...sandbox, "true"]).status !== 0)("GC from a sandbox is refused and leaves the consumer's service running", async () => {
+  const f = fixture("sandbox"), marker = join(f.dir, "ready"), finish = join(f.dir, "finish");
+  const p = start(f.name, marker, finish, ["-f", f.file, "--disposable-volumes"]);
+  await ready(p, marker);
+  const gc = spawnSync("bwrap", [...sandbox, process.execPath, cli, "gc", f.name, "--apply"], { env, encoding: "utf8", timeout: 60_000 });
+  expect(gc.status).toBe(1);
+  expect(gc.stderr).toContain("PID namespace of the Docker daemon");
+  await healthy(f.name);
+  writeFileSync(finish, "");
+  expect(await p.exited).toBe(0);
+  expire(f.name);
+});
+
 test("manual hold requires a reason and wrong lease cannot release it", () => {
   const f = fixture("hold");
   expect(call("hold", f.name, "-f", f.file).status).not.toBe(0);
