@@ -40,9 +40,10 @@ case "$1" in
     if [ -e "$loaded$job" ] || [ -e "\${0%/*}/broken" ]; then echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; fi
     : > "$loaded$job";;
 esac`;
-// A release with the real timer files; a mark makes the named ones differ from every other release.
+// A release with the real timer files, in a directory named as a release is; a mark makes the named files differ from
+// every other release.
 function release(releases: string, name: string, marked: string[] = []): string {
-  const dir = join(releases, name);
+  const dir = join(releases, Buffer.from(name).toString("hex").padEnd(40, "0"));
   cpSync(integration, join(dir, "integration"), { recursive: true });
   for (const file of marked) writeFileSync(join(dir, "integration", file), readFileSync(join(dir, "integration", file), "utf8") + `# ${name}\n`);
   return dir;
@@ -77,6 +78,39 @@ test("Linux: files of an earlier release are replaced without enabling their tim
   for (const unit of units) expect(readFileSync(join(h.to, unit), "utf8")).toBe(readFileSync(join(integration, "systemd", unit), "utf8"));
   expect(h.calls()).toEqual([...probes, "systemctl --user daemon-reload"]);
   expect(readdirSync(h.to).sort()).toEqual(units);
+});
+
+const revision = "0123456789abcdef0123456789abcdef01234567";
+test.each([
+  ["under a name of the user's", (releases: string, copy: (dir: string) => void) => copy(join(releases, "backup"))],
+  ["under a revision with a letter after it", (releases: string, copy: (dir: string) => void) => copy(join(releases, revision + "a"))],
+  ["under a revision with a letter before it", (releases: string, copy: (dir: string) => void) => copy(join(releases, "a" + revision))],
+  ["under a revision, as a link to the user's own file", (releases: string, _: unknown, own: string) => {
+    mkdirSync(join(releases, revision, "integration/systemd"), { recursive: true });
+    symlinkSync(own, join(releases, revision, "integration/systemd", units[3]));
+  }],
+  ["under a revision that is a link to a directory", (releases: string, copy: (dir: string) => void) => { copy(join(releases, "../elsewhere")); symlinkSync(join(releases, "../elsewhere"), join(releases, revision)); }],
+  ["under a revision, in a directory that is a link", (releases: string, copy: (dir: string) => void) => {
+    copy(join(releases, "../elsewhere"));
+    mkdirSync(join(releases, revision));
+    symlinkSync(join(releases, "../elsewhere/integration"), join(releases, revision, "integration"));
+  }],
+])("Linux: a unit equal to a file that lies in releases %s is the user's and stays", (_, create) => {
+  const h = host("linux"), own = join(h.to, units[3]), text = "[Timer]\nOnCalendar=weekly\n";
+  mkdirSync(h.to, { recursive: true });
+  writeFileSync(own, text);
+  create(h.c.releases, dir => { mkdirSync(join(dir, "integration/systemd"), { recursive: true }); writeFileSync(join(dir, "integration/systemd", units[3]), text); }, own);
+  expect(applyTimers(h.c)).toEqual([`${own} was edited and is left as is`]);
+  expect(lstatSync(own).isFile()).toBe(true);
+  expect(readFileSync(own, "utf8")).toBe(text);
+});
+
+test("Linux: files of an earlier release are replaced when releases is reached through a link", () => {
+  const h = host("linux"), linked = join(h.c.releases, "../linked");
+  symlinkSync(h.c.releases, linked);
+  applyTimers({ ...h.c, release: release(h.c.releases, "old", [`systemd/${units[3]}`]) });
+  expect(applyTimers({ ...h.c, releases: linked })).toEqual([]);
+  expect(readFileSync(join(h.to, units[3]), "utf8")).toBe(readFileSync(join(integration, "systemd", units[3]), "utf8"));
 });
 
 test("Linux: a service file that was removed is created again and systemd reads it", () => {

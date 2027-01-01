@@ -2,7 +2,7 @@
 // only while it equals the one of some release, and a timer that already exists keeps its enabled state. A timer is
 // switched on when its file is created; its name waits in timers.pending until that has succeeded, so the next run
 // completes one that was cut short or whose command failed.
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { atomic } from "./release.ts";
@@ -75,7 +75,7 @@ function switchOn(c: TimerContext, file: Placed, commands: string[][]): string[]
 
 type Placed = { name: string; path: string; change: "created" | "updated" | "same" | "edited" };
 function place(c: TimerContext, kind: "systemd" | "launchd", to: string): Placed[] {
-  const from = join(c.release, "integration", kind);
+  const from = join(c.release, "integration", kind), releases = realpathSync(c.releases);
   mkdirSync(to, { recursive: true });
   return readdirSync(from).sort().map(name => {
     const path = join(to, name), fresh = readFileSync(join(from, name)), found = lstatSync(path, { throwIfNoEntry: false });
@@ -83,7 +83,9 @@ function place(c: TimerContext, kind: "systemd" | "launchd", to: string): Placed
     if (found?.isSymbolicLink()) return { name, path, change: "edited" };
     const present = found ? readFileSync(path) : undefined;
     if (present?.equals(fresh)) return { name, path, change: "same" };
-    if (present && !readdirSync(c.releases).some(release => sameFile(join(c.releases, release, "integration", kind, name), present))) return { name, path, change: "edited" };
+    // A released file lies in releases/<revision> and is reached through no link: a copy the user keeps next to the
+    // releases and a link to the user's own file are not one.
+    if (present && !readdirSync(releases).some(release => /^[0-9a-f]{40}$/.test(release) && sameFile(join(releases, release, "integration", kind, name), present))) return { name, path, change: "edited" };
     // A link under the temporary name is removed itself, and the copy is created anew.
     const temporary = `${path}.tmp`;
     rmSync(temporary, { force: true });
@@ -93,7 +95,7 @@ function place(c: TimerContext, kind: "systemd" | "launchd", to: string): Placed
   });
 }
 function sameFile(path: string, bytes: Buffer): boolean {
-  try { return readFileSync(path).equals(bytes); } catch { return false; }
+  try { return realpathSync(path) === path && readFileSync(path).equals(bytes); } catch { return false; }
 }
 function edited(files: Placed[]): string[] { return files.filter(file => file.change === "edited").map(file => `${file.path} was edited and is left as is`); }
 
