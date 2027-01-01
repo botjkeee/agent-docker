@@ -7,6 +7,7 @@ import { lockCommand } from "./macos.ts";
 import { docker, dockerEnvironment, endpoint, imageEnvironments, foreignManaged, cacheGc } from "./docker.ts";
 import { transaction, lease, type Transaction } from "./lifecycle.ts";
 import { preview, type Finding } from "./retention.ts";
+import { versionLine } from "./version.ts";
 
 const cli = realpathSync(import.meta.path);
 function parse(args: string[]): Options {
@@ -77,8 +78,9 @@ async function run(r: Registry, o: Options): Promise<number> {
 async function main(): Promise<number> {
   const [action = "help", ...args] = process.argv.slice(2);
   if (action === "help" || action === "--help") {
-    console.log("agent-docker run [ENV] -f compose.yaml [--disposable-volumes] -- COMMAND...\nagent-docker run ENV --reuse -- COMMAND...\nagent-docker hold ENV -f compose.yaml --reason REASON\nagent-docker release ENV --lease TOKEN\nagent-docker status [ENV] [--json]\nagent-docker port ENV SERVICE PORT\nagent-docker gc [ENV] [--apply] [--json]\nagent-docker cache-gc [--apply]"); return 0;
+    console.log("agent-docker run [ENV] -f compose.yaml [--disposable-volumes] -- COMMAND...\nagent-docker run ENV --reuse -- COMMAND...\nagent-docker hold ENV -f compose.yaml --reason REASON\nagent-docker release ENV --lease TOKEN\nagent-docker status [ENV] [--json]\nagent-docker port ENV SERVICE PORT\nagent-docker gc [ENV] [--apply] [--json]\nagent-docker cache-gc [--apply]\nagent-docker --version"); return 0;
   }
+  if (action === "version" || action === "--version") { console.log(versionLine()); return 0; }
   if (!["linux", "darwin"].includes(process.platform)) throw new Error("agent-docker requires Linux or macOS");
   if (action === "run") {
     // macOS has no setsid command; detached makes the child call setsid(2), and _run verifies it.
