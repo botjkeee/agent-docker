@@ -32,7 +32,8 @@ type Installed = { release: string; revision: string; version: string };
 // says what is installed now.
 export function inspect(p: Paths, s: Source, bun: string): Installed | undefined {
   if (!["linux", "darwin"].includes(process.platform)) throw new Refusal("agent-docker requires Linux or macOS");
-  if (`${bun}${p.current}`.includes("'")) throw new Refusal("a path with a single quote cannot be written into the launcher");
+  // sh would misread a quote, and the next run, which looks for the launcher's line, would not find one broken in two.
+  if (/['\n]/.test(`${bun}${p.current}`)) throw new Refusal("a path with a single quote or a line break cannot be written into the launcher");
   const launcher = lstatSync(p.launcher, { throwIfNoEntry: false }), runs = launchLine(`${p.current}/src/cli.ts`);
   if (launcher && !(launcher.isFile() && readFileSync(p.launcher, "utf8").split("\n").some(line => runs.test(line.trim())))) throw new Refusal(`${p.launcher} is not managed by this installer; update agent-docker the way it was installed`);
   if (!lstatSync(p.current, { throwIfNoEntry: false })) return;

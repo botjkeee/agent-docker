@@ -116,11 +116,11 @@ test("another system is refused and leaves nothing on the disk", () => {
   expect(readdirSync(home)).toEqual([]);
 });
 
-test("a home with a single quote in its path gets no launcher that sh would misread", () => {
-  const home = directory("it's");
+test.each(["it's", "two\nlines"])("a home with a single quote or a line break in its path (%j) gets no launcher that sh or the next run would misread", name => {
+  const home = directory(name);
   const p = installer(tree("1.1.0"), home, ["--revision", revision(1)]);
   expect(p.status).toBe(1);
-  expect(p.stderr).toBe("a path with a single quote cannot be written into the launcher\n");
+  expect(p.stderr).toBe("a path with a single quote or a line break cannot be written into the launcher\n");
   expect(readdirSync(home)).toEqual([]);
 });
 
