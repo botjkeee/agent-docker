@@ -9,24 +9,36 @@
 
 ```bash
 git clone https://github.com/botjkeee/agent-docker.git ~/projects/agent-docker
-mkdir -p ~/.local/bin
-printf '#!/bin/sh\nexec bun "$HOME/projects/agent-docker/src/cli.ts" "$@"\n' > ~/.local/bin/agent-docker
-chmod +x ~/.local/bin/agent-docker
+bun ~/projects/agent-docker/scripts/install.ts
+agent-docker --version   # номер версии и ревизия, Docker для этого не нужен
 agent-docker status
 ```
 
-`bun` и `~/.local/bin` должны быть в `PATH`. Обновление — `git pull`, когда `agent-docker status` не показывает потребителей.
-
-Автоматическая уборка на Linux по таймеру (нужен systemd; если у пользовательского systemd нет доступа к сокету Docker, юниты запускают команду через `sg docker`):
+`bun` и `~/.local/bin` должны быть в `PATH`; установщику нужны ещё `git` и `tar`. Он копирует закоммиченный `HEAD` клона в `~/.local/share/agent-docker/releases/<ревизия>`, переключает на него ссылку `current` и пишет запускалку `~/.local/bin/agent-docker` с полным путём к тому `bun`, которым запущен. В клоне не должно быть незакоммиченных правок. После установки клон нужен только для обновления:
 
 ```bash
-mkdir -p ~/.config/systemd/user
-cp ~/projects/agent-docker/integration/systemd/* ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now agent-docker-gc.timer agent-docker-cache-gc.timer
+git -C ~/projects/agent-docker pull
+bun ~/projects/agent-docker/scripts/install.ts
 ```
 
-Без таймеров убирайте вручную: `agent-docker gc --apply`. Скилл для агентов — `integration/docker-local-dev/`.
+Пока у какого-нибудь окружения есть потребитель (`agent-docker status`), установщик отказывается и ничего не переключает: повторите, когда потребителей не останется. Более старую версию поверх новой он не ставит. Прежние релизы остаются в `releases/`, поэтому процессы, начатые до обновления, дорабатывают на своих файлах. Оборванную установку доводит до конца повторный запуск. Запускалку, которую писал не он, и `current`, который не ведёт в `releases/`, установщик не трогает и отказывается. Из распакованного архива без git ревизию передают явно: `bun scripts/install.ts --revision <40 знаков>`.
+
+### Автоматическая уборка
+
+Таймеры уборки ставит установщик: на Linux это таймеры systemd пользователя в `~/.config/systemd/user` (юниты запускают команду через `/usr/bin/sg docker`), на macOS — задания launchd в `~/Library/LaunchAgents`, которые работают, пока пользователь в системе. При первой установке и при каждом следующем запуске правила одни:
+
+- файла нет — он создаётся, а таймер включается (`systemctl --user enable --now`, на macOS `launchctl bootstrap`);
+- файл совпадает с файлом любого релиза из `releases/` — он заменяется новым; на macOS загруженное задание при этом перезагружается, выгруженное остаётся выгруженным;
+- файл правили — он остаётся как есть, установщик печатает предупреждение;
+- включённость существующего таймера не меняется: выключенный через `systemctl --user disable --now` остаётся выключенным.
+
+Таймеры пропускаются, только если им негде или нечем работать: на Linux нет `systemctl` или `systemctl --user` не отвечает, нет `docker` в `PATH`, нет `/usr/bin/sg` или пользователь не в группе `docker`; на macOS в `PATH` нет `launchctl` или `docker`. Установка при этом проходит, а причина печатается строкой `warning: …`, как и любой сбой `systemctl` или `launchctl`. Docker, который просто не запущен, не помеха: проход таймера завершится ошибкой и повторится. Без таймеров убирайте вручную: `agent-docker gc --apply`. Поставить их позже:
+
+```bash
+bun ~/.local/share/agent-docker/current/scripts/install.ts
+```
+
+Скилл для агентов — `integration/docker-local-dev/`.
 
 ### macOS
 
@@ -34,19 +46,14 @@ systemctl --user enable --now agent-docker-gc.timer agent-docker-cache-gc.timer
 
 Сокет берётся из текущего контекста Docker (`docker context show`). Принимается только локальный `unix://`, контексты `tcp://` и `ssh://` отклоняются; `DOCKER_HOST` и `DOCKER_CONTEXT` не учитываются. Начатый `run` и вызовы `agent-docker` внутри его команды работают с тем Docker, с которым он начал, даже если контекст переключили. Остальные команды и автоуборка видят только окружения Docker из текущего контекста.
 
-Автоматическая уборка через launchd, пока пользователь в системе:
+Проверить уборку сразу:
 
 ```bash
-mkdir -p ~/Library/LaunchAgents ~/Library/Logs
-cp ~/projects/agent-docker/integration/launchd/*.plist ~/Library/LaunchAgents/
-for job in gc cache-gc; do
-  launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.datalouna.agent-docker.$job.plist
-done
-launchctl kickstart "gui/$(id -u)/dev.datalouna.agent-docker.gc"   # проверить сразу
+launchctl kickstart "gui/$(id -u)/dev.datalouna.agent-docker.gc"
 cat ~/Library/Logs/agent-docker-gc.log
 ```
 
-В журнале остаётся вывод последнего прохода. Если Docker не запущен, проход завершается ошибкой; `gc` повторится через 15 минут, `cache-gc` — на следующий день в 12:00. `docker` и `bun` ищутся в `~/.local/bin`, `~/.bun/bin`, `~/.orbstack/bin`, `~/.docker/bin`, `/opt/homebrew/bin`, `/usr/local/bin` и системных каталогах; для других мест поправьте `PATH` в plist. Отключение: `launchctl bootout "gui/$(id -u)/dev.datalouna.agent-docker.gc"`, так же для `cache-gc`, затем удалите оба plist.
+В журнале остаётся вывод последнего прохода. Если Docker не запущен, проход завершается ошибкой; `gc` повторится через 15 минут, `cache-gc` — на следующий день в 12:00. `docker` и `bun` ищутся в `~/.local/bin`, `~/.bun/bin`, `~/.orbstack/bin`, `~/.docker/bin`, `/opt/homebrew/bin`, `/usr/local/bin` и системных каталогах; для других мест поправьте `PATH` в plist — правленый файл установщик больше не обновляет. Отключение: `launchctl bootout "gui/$(id -u)/dev.datalouna.agent-docker.gc"`, так же для `cache-gc`. Выгруженное задание установщик сам не загружает, но launchd загрузит его при следующем входе в систему; если удалить plist, следующий запуск установщика создаст и загрузит задание заново.
 
 ## Если у Docker кончились сети
 
@@ -123,6 +130,6 @@ GC проверяет сессию процессов вместе с идент
 
 Таймер `agent-docker-gc.timer` (на macOS задание `dev.datalouna.agent-docker.gc`) проверяет осиротевшие и истёкшие окружения каждые 15 минут. Истёкшее окружение удаляется на следующем проходе. `agent-docker-cache-gc.timer` (`dev.datalouna.agent-docker.cache-gc`) ежедневно обслуживает только локальный default BuildKit cache. Неиспользуемый кэш других локальных сборок тоже может освобождаться; активные записи защищает BuildKit. Бюджет мягкий, образы и постоянные данные в него не входят. Пользовательские удалённые builders не обслуживаются.
 
-При установке через `scripts/install.ts` (только Linux) исходники лежат в `~/.local/share/agent-docker/releases/<revision>`, текущая версия выбирается симлинком `current`. Блокировки не удаляются при обычной уборке: замена inode нарушила бы синхронизацию процессов.
+Исходники установленной программы лежат в `~/.local/share/agent-docker/releases/<revision>`, текущая версия выбирается симлинком `current`. Блокировки не удаляются при обычной уборке: замена inode нарушила бы синхронизацию процессов.
 
-Разработка: `bun test --timeout 180000` на изолированном хосте с Docker, Linux или macOS. На Linux `FAKE_MACOS=1 bun test --timeout 180000 tests/e2e.test.ts` прогоняет тот же набор через код для macOS с имитацией `lockf` и `sysctl`; настоящую macOS это не заменяет. Тесты песочниц и системных контейнеров требуют `bwrap` (bubblewrap) и без него пропускаются. Тесты создают собственные ресурсы с уникальным суффиксом и не выполняют глобальный prune. `scripts/install.ts` обновляет уже существующую установку с раздельными релизами (`~/.local/share/agent-docker/releases`), для первой установки он не подходит. Проверка установленной команды: `bun scripts/smoke.ts`.
+Разработка: `bun test --timeout 180000` на изолированном хосте с Docker, Linux или macOS. На Linux `FAKE_MACOS=1 bun test --timeout 180000 tests/e2e.test.ts` прогоняет тот же набор через код для macOS с имитацией `lockf` и `sysctl`; настоящую macOS это не заменяет. Тесты создают собственные ресурсы с уникальным суффиксом и не выполняют глобальный prune. Тесты установщика и таймеров работают во временном `HOME` с подставными `systemctl` и `launchctl`, Docker им не нужен. Проверка установленной команды: `bun scripts/smoke.ts`.
