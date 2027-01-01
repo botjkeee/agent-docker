@@ -226,6 +226,60 @@ test("Linux: an edited timer is not enabled even when timers.pending names it", 
   expect(listed(h.c)).toBe("no file");
 });
 
+test.each([
+  ["was edited", (path: string) => writeFileSync(path, "[Service]\nExecStart=/bin/true\n")],
+  ["is a link", (path: string, c: TimerContext) => symlinkSync(join(c.home, "gone"), path)],
+])("Linux: a missing timer is neither created nor enabled next to a service that %s, until the service is the installer's again", (_, create) => {
+  const h = host("linux"), service = join(h.to, units[2]);
+  mkdirSync(h.to, { recursive: true });
+  create(service, h.c);
+  const warnings = [`${service} was edited and is left as is`, `${units[3]} was not set up: ${service} was edited`];
+  expect(applyTimers(h.c)).toEqual(warnings);
+  expect(readdirSync(h.to).sort()).toEqual(units.slice(0, 3));
+  expect(h.calls()).toEqual([...always, `systemctl --user enable --now ${units[1]}`]);
+  expect(listed(h.c)).toBe("no file");
+  expect(applyTimers(h.c)).toEqual(warnings);
+  expect(readdirSync(h.to).sort()).toEqual(units.slice(0, 3));
+  expect(h.calls()).toEqual(always);
+  rmSync(service);
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readdirSync(h.to).sort()).toEqual(units);
+  expect(h.calls()).toEqual([...always, `systemctl --user enable --now ${units[3]}`]);
+});
+
+test("Linux: a timer named in timers.pending is not enabled next to an edited service, and the name goes with one warning", () => {
+  const h = host("linux"), service = join(h.to, units[2]);
+  applyTimers(h.c); h.calls();
+  writeFileSync(service, "[Service]\nExecStart=/bin/true\n");
+  writeFileSync(h.c.pending, JSON.stringify([units[3], units[1]]));
+  expect(applyTimers(h.c)).toEqual([`${service} was edited and is left as is`, `${units[3]} was not set up: ${service} was edited`]);
+  expect(h.calls()).toEqual([...always, `systemctl --user enable --now ${units[1]}`]);
+  expect(listed(h.c)).toBe("no file");
+  expect(applyTimers(h.c)).toEqual([`${service} was edited and is left as is`]); // the timer is in place and no name waits
+  expect(h.calls()).toEqual(always);
+});
+
+test("Linux: a timer of an earlier release is still replaced next to an edited service, whatever timers.pending names", () => {
+  const h = host("linux"), service = join(h.to, units[2]);
+  applyTimers({ ...h.c, release: release(h.c.releases, "old", [`systemd/${units[3]}`]) }); h.calls();
+  writeFileSync(service, "[Service]\nExecStart=/bin/true\n");
+  writeFileSync(h.c.pending, JSON.stringify([units[3]]));
+  expect(applyTimers(h.c)).toEqual([`${service} was edited and is left as is`, `${units[3]} was not set up: ${service} was edited`]);
+  expect(readFileSync(join(h.to, units[3]), "utf8")).toBe(readFileSync(join(integration, "systemd", units[3]), "utf8"));
+  expect(h.calls()).toEqual(always);
+  expect(listed(h.c)).toBe("no file");
+});
+
+test("Linux: a missing service is created next to an edited timer, which needs it, and nothing is enabled", () => {
+  const h = host("linux"), timer = join(h.to, units[3]);
+  applyTimers(h.c); h.calls();
+  writeFileSync(timer, "[Timer]\nOnCalendar=weekly\n");
+  rmSync(join(h.to, units[2]));
+  expect(applyTimers(h.c)).toEqual([`${timer} was edited and is left as is`]);
+  expect(readFileSync(join(h.to, units[2]), "utf8")).toBe(readFileSync(join(integration, "systemd", units[2]), "utf8"));
+  expect(h.calls()).toEqual(always);
+});
+
 test.each(["{", '{"0":"agent-docker-gc.timer"}'])("Linux: timers.pending that is no list of names (%s) names nothing", text => {
   const h = host("linux");
   applyTimers(h.c); h.calls();

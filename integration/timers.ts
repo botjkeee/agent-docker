@@ -35,12 +35,24 @@ function noSystemd(c: TimerContext): string | undefined {
 }
 
 function systemd(c: TimerContext): string[] {
-  const to = join(c.home, ".config/systemd/user"), files = survey(c, "systemd", to), timers = due(c, files.filter(file => file.name.endsWith(".timer")));
+  const to = join(c.home, ".config/systemd/user"), files = survey(c, "systemd", to), wanted = due(c, files.filter(file => file.name.endsWith(".timer")));
+  // A timer and its service are one pair: next to a service of the user's the timer would start the user's command on
+  // a schedule, so it is neither created nor switched on. It stays missing, and a missing timer is set up by the run
+  // that finds the service the installer's again.
+  const held = wanted.filter(timer => usersService(files, timer)), timers = wanted.filter(timer => !held.includes(timer));
   setPending(c, timers.map(file => file.name));
-  place(c, "systemd", to, files);
+  place(c, "systemd", to, files.filter(file => !(file.change === "created" && held.includes(file))));
   // On every run: one that failed after updated units would never be repeated by a run that finds the files the same.
   const reload = failure(c, ["systemctl", "--user", "daemon-reload"]);
-  return [...edited(files), ...reload, ...timers.flatMap(file => switchOn(c, file, [["systemctl", "--user", "enable", "--now", file.name]]))];
+  return [
+    ...edited(files),
+    ...held.map(timer => `${timer.name} was not set up: ${usersService(files, timer)!.path} was edited`),
+    ...reload,
+    ...timers.flatMap(file => switchOn(c, file, [["systemctl", "--user", "enable", "--now", file.name]])),
+  ];
+}
+function usersService(files: Unit[], timer: Unit): Unit | undefined {
+  return files.find(file => file.change === "edited" && file.name === timer.name.replace(/\.timer$/, ".service"));
 }
 
 function launchd(c: TimerContext): string[] {
