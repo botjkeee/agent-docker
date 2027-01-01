@@ -80,7 +80,8 @@ function publish(p: Paths, s: Source, bun: string, release: string): void {
   const expected = answerOf(s), present = lstatSync(release, { throwIfNoEntry: false });
   if (present && !(present.isDirectory() && said(bun, [join(release, "src/cli.ts"), "--version"]) === expected)) throw new Refusal(`${release} is not a complete release of ${s.revision}; remove it and re-run`);
   mkdirSync(p.releases, { recursive: true, mode: 0o700 });
-  for (const left of readdirSync(p.releases).filter(name => name.startsWith(".staging-"))) rmSync(join(p.releases, left), { recursive: true, force: true });
+  // Only what an interrupted run of this installer left: nothing else in releases is ever removed.
+  for (const left of readdirSync(p.releases).filter(name => /^\.staging-[0-9a-f]{40}-\d+$/.test(name))) rmSync(join(p.releases, left), { recursive: true, force: true });
   if (present) return;
   const staging = join(p.releases, `.staging-${s.revision}-${process.pid}`);
   mkdirSync(staging, { mode: 0o700 });

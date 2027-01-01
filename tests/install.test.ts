@@ -289,6 +289,16 @@ test("what an interrupted build left behind is removed, never taken for a releas
   expect(answer(home)).toBe(`agent-docker 1.1.0 (${r})\n`);
 });
 
+test("only directories of the installer's own staging form are removed from releases", () => {
+  const home = directory("home"), l = layout(home), r = revision(1);
+  const own = [`.staging-${r}-1`, `.staging-${revision(2)}-4194304`];
+  const kept = [".staging-backup", `.staging-${r}`, `.staging-${r}-`, `.staging-${r}-1.bak`, `.staging-${r}-pid`, `.staging-${r.slice(1)}-1`, `.staging-${r.toUpperCase().replace(/1/g, "A")}-1`, `my.staging-${r}-1`];
+  for (const name of [...own, ...kept]) { mkdirSync(join(l.releases, name), { recursive: true }); writeFileSync(join(l.releases, name, "file"), ""); }
+  expect(outcome(installer(tree("1.1.0"), home, ["--revision", r]))).toBe(`installed ${r} (1.1.0)`);
+  expect(readdirSync(l.releases).sort()).toEqual([...kept, r].sort());
+  for (const name of kept) expect(readdirSync(join(l.releases, name))).toEqual(["file"]);
+});
+
 test("what an interrupted switch or write left behind does not get in the way", () => {
   const home = directory("home"), l = layout(home), r = revision(1);
   mkdirSync(dirname(l.launcher), { recursive: true }); mkdirSync(l.base, { recursive: true });
