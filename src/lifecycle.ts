@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { load, save, forget, manifests, alive, initialPidNamespace, type Registry } from "./state.ts";
+import { load, save, forget, manifests, alive, dockerPidNamespace, type Registry } from "./state.ts";
 import { configuration, checkProject, checkResourceNames, cleanup, cleanupImages, projectContainers, start, stop, resume, inventory, port } from "./docker.ts";
 import { expiresAt, overLimit } from "./retention.ts";
 import { type Options, type Lease, type Manifest } from "./model.ts";
@@ -86,7 +86,7 @@ export async function transaction(r: Registry, t: Transaction): Promise<unknown>
     if (!m.leases.some(l => l.token === o.lease)) throw new Error("Unknown lease; no consumers were released");
     m.leases = m.leases.filter(l => l.token !== o.lease);
   } else {
-    if (!initialPidNamespace()) throw new Error("gc must run in the host PID namespace to verify consumers");
+    if (!dockerPidNamespace()) throw new Error("gc must run in the PID namespace of the Docker daemon to verify consumers");
     const orphaned = m.leases.filter(l => !alive(l));
     if (!o.apply) return { environment: m.name, orphaned: orphaned.map(l => l.token), action: m.leases.length === orphaned.length ? (m.phase === "cleanup" ? "remove-partial" : "stop") : "retain-active" };
     m.leases = m.leases.filter(l => alive(l));
