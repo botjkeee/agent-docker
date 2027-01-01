@@ -274,6 +274,8 @@ test.each([
   ["runs the installed program with a shell", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec /bin/sh '${l.current}/src/cli.ts' "$@"\n`)],
   ["runs it with a program whose name only ends like bun", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec /opt/notbun ${l.current}/src/cli.ts "$@"\n`)],
   ["runs it with a program whose name only starts like bun", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec '/opt/bunx' '${l.current}/src/cli.ts' "$@"\n`)],
+  ["runs it with a program whose name only starts like bun.exe", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec /opt/bun.exe.old ${l.current}/src/cli.ts "$@"\n`)],
+  ["runs it with a program whose name is bun and any sign and exe", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec "/opt/bun-exe" "${l.current}/src/cli.ts" "$@"\n`)],
   ["runs it with a program that only lies in a directory named bun", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec "/opt/bun/node" "${l.current}/src/cli.ts" "$@"\n`)],
   ["runs it with a program whose name is bun only after a quote", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec /opt/x'bun ${l.current}/src/cli.ts "$@"\n`)],
   ["runs a file of a name one sign away", (file: string, l: ReturnType<typeof layout>) => writeFileSync(file, `#!/bin/sh\nexec bun '${l.current}/src/cli-ts' "$@"\n`)],
@@ -495,12 +497,13 @@ test.each([
   ["with a line of its own", (bun: string, cli: string) => `#!/bin/sh\nexport LANG=C\nexec '${bun}' '${cli}' "$@"\n`],
   ["with other spaces and quotes", (bun: string, cli: string) => `#!/bin/sh\n\texec  "${bun}"\t"${cli}"  "$@"  \n`],
   ["without quotes", (bun: string, cli: string) => `#!/bin/sh\nexec ${bun} ${cli} "$@"\n`],
+  ["for the bun.exe that the npm package of Bun brings on every system", (_: string, cli: string, other: string) => `#!/bin/sh\nexec '${other}.exe' '${cli}' "$@"\n# by hand\n`],
   ["under another interpreter line", (bun: string, cli: string) => `#!/bin/sh -e\nexec '${bun}' '${cli}' "$@"\n`],
   ["without the last line break", (bun: string, cli: string) => `#!/bin/sh\nexec '${bun}' '${cli}' "$@"`],
   ["for another bun, with a line of its own", (_: string, cli: string, other: string) => `#!/bin/sh\nexec '${other}' '${cli}' "$@"\n# by hand\n`],
 ])("a launcher %s that runs the installed program stays as it is", (_, text) => {
   const home = installed("1.1.0", 1), l = layout(home), other = join(home, "other/bun");
-  mkdirSync(dirname(other)); symlinkSync(process.execPath, other);
+  mkdirSync(dirname(other)); symlinkSync(process.execPath, other); symlinkSync(process.execPath, other + ".exe");
   const own = text(process.execPath, `${l.current}/src/cli.ts`, other);
   writeFileSync(l.launcher, own);
   const p = installer(tree("1.2.0"), home, ["--revision", revision(2)]);

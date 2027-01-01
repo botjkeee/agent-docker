@@ -55,10 +55,11 @@ function heldRevision(dir: string): string | undefined {
   try { return readFileSync(join(dir, ".revision"), "utf8").trim(); } catch { return undefined; }
 }
 // The line a launcher starts the program with: exec <bun> <cli.ts> "$@", quoted or not, where <bun> is bun itself or
-// a path to a file of that name. The path in a comment or as the beginning of a longer name does not make a launcher
-// ours, and neither does a launcher that hands the program to something else.
+// a path to a file named bun or bun.exe (the npm package of Bun names it so on every system). The path in a comment
+// or as the beginning of a longer name does not make a launcher ours, and neither does a launcher that hands the
+// program to something else.
 function launchLine(cli: string): RegExp {
-  const bun = `(?:'(?:[^']*/)?bun'|"(?:[^"]*/)?bun"|(?:[^\\s'"]*/)?bun)`;
+  const name = "bun(?:\\.exe)?", bun = `(?:'(?:[^']*/)?${name}'|"(?:[^"]*/)?${name}"|(?:[^\\s'"]*/)?${name})`;
   return new RegExp(`^exec\\s+${bun}\\s+['"]?${cli.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]?\\s+"\\$@"$`);
 }
 
