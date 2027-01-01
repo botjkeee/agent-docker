@@ -314,6 +314,65 @@ test("Linux: a missing service is created next to an edited timer, which needs i
   expect(h.calls()).toEqual(always);
 });
 
+// What "systemctl --user edit" writes next to a unit, whose file it leaves as it is.
+function dropIn(unit: string): string {
+  mkdirSync(`${unit}.d`, { recursive: true });
+  writeFileSync(join(`${unit}.d`, "override.conf"), "[Service]\nExecStart=\nExecStart=/bin/true\n");
+  return `${unit}.d`;
+}
+
+test("Linux: a service with a drop-in is the user's: its missing timer is neither created nor enabled until the drop-in is gone", () => {
+  const h = host("linux"), service = join(h.to, units[2]);
+  applyTimers(h.c);
+  const directory = dropIn(service);
+  rmSync(join(h.to, units[3])); h.calls();
+  expect(applyTimers(h.c)).toEqual([`${service} was edited and is left as is`, `${units[3]} was not set up: ${service} was edited`]);
+  expect(readdirSync(h.to).sort()).toEqual([...units.slice(0, 3), `${units[2]}.d`]);
+  expect(h.calls()).toEqual(always);
+  expect(listed(h.c)).toBe("no file");
+  rmSync(directory, { recursive: true });
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readdirSync(h.to).sort()).toEqual(units);
+  expect(h.calls()).toEqual([...always, `systemctl --user enable --now ${units[3]}`]);
+});
+
+test.each([units[2], units[3]])("Linux: %s of an earlier release that has a drop-in is the user's and is not replaced", name => {
+  const h = host("linux"), unit = join(h.to, name);
+  applyTimers({ ...h.c, release: release(h.c.releases, "old", [`systemd/${name}`]) }); h.calls();
+  dropIn(unit);
+  expect(applyTimers(h.c)).toEqual([`${unit} was edited and is left as is`]);
+  expect(readFileSync(unit, "utf8")).toEndWith("# old\n");
+  expect(h.calls()).toEqual(always);
+});
+
+test.each([[units[2], units.slice(0, 2)], [units[3], units.slice(0, 3)]] as const)("Linux: a drop-in makes %s the user's though the file itself is missing: it is not created, and its pair is not switched on", (name, created) => {
+  const h = host("linux"), unit = join(h.to, name);
+  dropIn(unit);
+  expect(applyTimers(h.c)).toEqual([`${unit} was edited and is left as is`, ...(name === units[2] ? [`${units[3]} was not set up: ${unit} was edited`] : [])]);
+  expect(readdirSync(h.to).sort()).toEqual([...created, `${name}.d`].sort());
+  expect(h.calls()).toEqual([...always, `systemctl --user enable --now ${units[1]}`]);
+  expect(listed(h.c)).toBe("no file");
+});
+
+test.each([
+  ["an empty directory", (path: string) => mkdirSync(path)],
+  ["a file", (path: string) => writeFileSync(path, "[Service]\n")],
+])("Linux: %s under the name of the drop-ins of a unit is no edit", (_, create) => {
+  const h = host("linux");
+  mkdirSync(h.to, { recursive: true });
+  for (const unit of units) create(join(h.to, `${unit}.d`));
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(readdirSync(h.to).filter(name => !name.endsWith(".d")).sort()).toEqual(units);
+  expect(h.calls()).toEqual([...always, `systemctl --user enable --now ${units[1]}`, `systemctl --user enable --now ${units[3]}`]);
+});
+
+test("macOS: a directory under the name of drop-ins means nothing to launchd, and the job is set up", () => {
+  const h = host("darwin");
+  for (const job of jobs) dropIn(join(h.to, `${job}.plist`));
+  expect(applyTimers(h.c)).toEqual([]);
+  expect(h.calls()).toEqual(jobs.map(job => `launchctl bootstrap gui/501 ${join(h.to, job)}.plist`));
+});
+
 test.each(["{", '{"0":"agent-docker-gc.timer"}'])("Linux: timers.pending that is no list of names (%s) names nothing", text => {
   const h = host("linux");
   applyTimers(h.c); h.calls();

@@ -104,6 +104,9 @@ function survey(c: TimerContext, kind: "systemd" | "launchd", to: string): Unit[
   const from = join(realpathSync(c.release), "integration", kind), releases = realpathSync(c.releases), own = kind === "systemd" ? /\.(service|timer)$/ : /\.plist$/;
   return readdirSync(from).sort().filter(name => own.test(name) && plain(join(from, name))).map(name => {
     const path = join(to, name), found = lstatSync(path, { throwIfNoEntry: false });
+    // "systemctl --user edit" leaves the file as it is and writes into <file>.d: such a unit is the user's, and it
+    // stays so while anything lies there, with or without the file.
+    if (kind === "systemd" && entries(`${path}.d`).length) return { name, path, change: "edited" };
     if (!found) return { name, path, change: "created" };
     // A link, a dangling one too, is the user's.
     if (found.isSymbolicLink()) return { name, path, change: "edited" };
@@ -123,6 +126,7 @@ function place(c: TimerContext, kind: "systemd" | "launchd", to: string, files: 
     renameSync(temporary, file.path);
   }
 }
+function entries(directory: string): string[] { try { return readdirSync(directory); } catch { return []; } }
 function sameFile(path: string, bytes: Buffer): boolean {
   try { return plain(path) && readFileSync(path).equals(bytes); } catch { return false; }
 }
